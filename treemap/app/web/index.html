@@ -302,6 +302,12 @@
     <div id="effectGrid" class="effgrid"></div>
     <button id="btnEffStop" class="danger full" type="button">Stop effect</button>
 
+    <h3>Backup</h3>
+    <p class="muted">Saves presets, playlists, schedules, scenes, the tree map and captures. Your Claude API key is not included.</p>
+    <button id="btnBackup" class="secondary full" type="button">Download backup</button>
+    <button id="btnRestore" class="secondary full" type="button">Restore from backup</button>
+    <input id="restoreFile" type="file" accept="application/json,.json" hidden>
+
     <h3>Scene JSON</h3>
     <textarea id="sceneJson" rows="10" spellcheck="false" autocapitalize="off" autocorrect="off"></textarea>
     <button id="sceneApply" class="secondary full" type="button">Apply JSON</button>

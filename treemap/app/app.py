@@ -19,6 +19,7 @@ import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 
 import cv2
@@ -56,6 +57,11 @@ DEFAULT_CONFIG = {
     "mqtt": {"enabled": True},
     "default_preset": "classic-warm-white",
 }
+APP_VERSION = "0.2.0"
+BACKUP_TOP_FILES = ("config.json", "tree_coords.csv", "tree_coords_unrefined.csv",
+                    "presets.json", "schedules.json", "scenes.json")
+BACKUP_CAPTURE_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*\.(csv|json|png)")
+BACKUP_MAX_BYTES = 64 * 1024 * 1024
 BUSY_MODES = ("capturing", "refining", "phonemap")
 PLACEHOLDER_IPS = {"192.168.1.50", "192.168.1.51"}   # the shipped example nodes
 PHONEMAP_MAX_S = 20 * 60                              # auto-cancel an abandoned phone session
@@ -748,6 +754,126 @@ class Controller:
 
         with ThreadPoolExecutor(max_workers=max(1, min(8, len(nodes)))) as ex:
             list(ex.map(one, nodes))
+
+    # ---- backup / restore ---------------------------------------------------------
+    def _backup_paths(self):
+        """{relative name: Path} of the top-level files the app owns (never secrets.json)."""
+        base = self.config_path.parent
+        return {"config.json": self.config_path,
+                "tree_coords.csv": self.coords_path,
+                "tree_coords_unrefined.csv": self.coords_path.with_name("tree_coords_unrefined.csv"),
+                "presets.json": base / "presets.json",
+                "schedules.json": base / "schedules.json",
+                "scenes.json": self.scenes_path}
+
+    def make_backup(self):
+        import base64
+        files = {}
+
+        def add(name, path):
+            try:
+                raw = Path(path).read_bytes()
+            except OSError:
+                return
+            if name == "config.json":                 # the MQTT password is a secret: leave it out
+                with contextlib.suppress(ValueError):
+                    cfg = json.loads(raw)
+                    if isinstance(cfg, dict) and isinstance(cfg.get("mqtt"), dict):
+                        cfg["mqtt"].pop("pass", None)
+                        raw = json.dumps(cfg, indent=2).encode()
+            try:
+                files[name] = {"encoding": "text", "data": raw.decode("utf-8")}
+            except UnicodeDecodeError:
+                files[name] = {"encoding": "base64", "data": base64.b64encode(raw).decode()}
+
+        for name, path in self._backup_paths().items():
+            add(name, path)
+        if self.captures_dir.is_dir():
+            for p in sorted(self.captures_dir.iterdir()):
+                if p.is_file() and BACKUP_CAPTURE_RE.fullmatch(p.name):
+                    add("captures/" + p.name, p)
+        return {"version": 1, "app_version": APP_VERSION,
+                "created": datetime.now().astimezone().isoformat(timespec="seconds"),
+                "files": files}
+
+    def restore_backup(self, doc):
+        import base64
+        import binascii
+        if not isinstance(doc, dict) or doc.get("version") != 1 or not isinstance(doc.get("files"), dict):
+            raise ApiError(400, "Not a Tree backup file (expected version 1).")
+        self._check_not_busy()
+        with self._pm_lock:
+            if self._phonemap is not None:
+                raise ApiError(409, "A phone mapping session is running - cancel it first.")
+        targets = self._backup_paths()
+        plan, total = [], 0
+        for name, ent in doc["files"].items():
+            if not isinstance(name, str) or not isinstance(ent, dict):
+                raise ApiError(400, "Malformed backup entry.")
+            parts = name.split("/")
+            if (name.startswith(("/", "\\")) or "\\" in name or ".." in parts or "" in parts
+                    or ":" in name or "\0" in name):
+                raise ApiError(400, f"Unsafe path in backup: {name!r}")
+            if name in targets:
+                dest = targets[name]
+            elif len(parts) == 2 and parts[0] == "captures" and BACKUP_CAPTURE_RE.fullmatch(parts[1]):
+                dest = self.captures_dir / parts[1]
+            else:
+                raise ApiError(400, f"File not allowed in a backup: {name!r}")
+            data = ent.get("data")
+            if ent.get("encoding") not in ("text", "base64") or not isinstance(data, str):
+                raise ApiError(400, f"Bad encoding for {name}")
+            try:
+                raw = data.encode("utf-8") if ent["encoding"] == "text" else base64.b64decode(data, validate=True)
+            except (binascii.Error, ValueError):
+                raise ApiError(400, f"Bad data for {name}")
+            total += len(raw)
+            if total > BACKUP_MAX_BYTES:
+                raise ApiError(413, "Backup is too large.")
+            if name.endswith(".json"):
+                try:
+                    parsed = json.loads(raw)
+                except ValueError:
+                    raise ApiError(400, f"{name} is not valid JSON")
+                if name == "config.json":
+                    if not isinstance(parsed, dict):
+                        raise ApiError(400, "config.json must be an object")
+                    validate_config(parsed, json.loads(json.dumps(DEFAULT_CONFIG)))
+                    cur_pass = (self.get_config().get("mqtt") or {}).get("pass")
+                    if cur_pass and isinstance(parsed.get("mqtt"), dict) and "pass" not in parsed["mqtt"]:
+                        parsed["mqtt"]["pass"] = cur_pass     # keep this install's own broker password
+                        raw = json.dumps(parsed, indent=2).encode()
+            elif name.endswith(".csv") and name.startswith("tree_coords"):
+                if not raw.startswith(b"node,index,x,y,z"):
+                    raise ApiError(400, f"{name} is not a coordinates file")
+            elif name.endswith(".png") and not raw.startswith(b"\x89PNG"):
+                raise ApiError(400, f"{name} is not a PNG")
+            plan.append((name, dest, raw))
+        if not plan:
+            raise ApiError(400, "The backup contains no files.")
+
+        self.runner.stop()
+        for name, dest, raw in plan:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dest.with_name(dest.name + ".tmp")
+            with open(tmp, "wb") as f:
+                f.write(raw)
+            os.replace(tmp, dest)
+        names = [n for n, _, _ in plan]
+        # reload the in-memory state
+        self.store.reload()
+        self.sched_store.reload()
+        with contextlib.suppress(Exception):
+            self.scheduler.location = self.get_location()
+        with self.lock:
+            self._coords_gen += 1
+            self._view_cache = {}
+            self.solved = None
+            self.refine_info = None
+        self.scene_prompt = ""
+        self._refresh_ha()
+        self.notify()
+        return {"ok": True, "restored": sorted(names)}
 
     def _check_not_busy(self):
         if self.mode in BUSY_MODES:
@@ -1665,6 +1791,14 @@ def create_app(config_path=None, captures_dir=None, coords_path=None, background
         ctl._coords_gen += 1
         solve_3d.read_coords_csv(ctl.coords_path)  # validates
         return {"ok": True, "captures": sorted(caps), "points": text.count("\n") - 1}
+
+    @app.get("/api/backup")
+    def backup():
+        return ctl.make_backup()
+
+    @app.post("/api/restore")
+    def restore(body: dict = Body(...)):
+        return ctl.restore_backup(body)
 
     @app.post("/api/flash")
     def flash(body: dict = Body(...)):

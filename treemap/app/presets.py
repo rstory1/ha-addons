@@ -251,6 +251,12 @@ class PresetStore:
         self._presets, self._playlists, self._fav = [], [], set()
         self._load()
 
+    def reload(self):
+        """Re-read the file (after a restore); an unreadable file leaves an empty store."""
+        with self._lock:
+            self._presets, self._playlists, self._fav = [], [], set()
+            self._load()
+
     def _load(self):
         try:
             with open(self.path) as f:

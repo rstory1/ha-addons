@@ -201,12 +201,19 @@ class ScheduleStore:
         self.path = str(path)
         self._lock = threading.RLock()
         self._items = []
+        self.reload()
+
+    def reload(self):
+        """Re-read the file (also used after a restore)."""
+        items = []
         try:
             with open(self.path) as f:
                 data = json.load(f)
-            self._items = [s for s in data.get("schedules", []) if isinstance(s, dict) and s.get("id")]
+            items = [s for s in data.get("schedules", []) if isinstance(s, dict) and s.get("id")]
         except (OSError, ValueError, AttributeError):
             pass
+        with self._lock:
+            self._items = items
 
     def _save(self):
         atomic_write_json(self.path, {"schedules": self._items})

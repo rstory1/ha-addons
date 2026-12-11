@@ -870,6 +870,33 @@ $("btnFlash").onclick = () => run(async () => {
   toast("Flashing for 3 s", "ok");
 });
 
+/* backup / restore */
+$("btnBackup").onclick = () => run(async () => {
+  const r = await fetch("api/backup");
+  if (!r.ok) throw new ApiError(`Backup failed (HTTP ${r.status})`, r.status);
+  const blob = new Blob([await r.text()], { type: "application/json" });
+  const d = new Date(), pad = (n) => String(n).padStart(2, "0");
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `treemap-backup-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}.json`;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  toast("Backup downloaded", "ok");
+});
+$("btnRestore").onclick = () => $("restoreFile").click();
+$("restoreFile").onchange = (ev) => run(async () => {
+  const f = ev.target.files[0];
+  ev.target.value = "";
+  if (!f) return;
+  let doc;
+  try { doc = JSON.parse(await f.text()); } catch (e) { toast("That file is not a valid backup.", "err"); return; }
+  if (!confirm(`Restore from "${f.name}"? This replaces your presets, schedules, settings and tree map.`)) return;
+  const r = await api("api/restore", "POST", doc);
+  toast(`Restored ${r.restored.length} files`, "ok");
+  await sleep(600);
+  location.reload();
+});
+
 /* raw effects, gamma, color */
 let effectsLoaded = false;
 async function loadEffects() {
