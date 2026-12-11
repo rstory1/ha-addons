@@ -168,3 +168,4 @@ table{width:100%;border-collapse:collapse;font-size:13px;margin-top:10px}td,th{p
 .checkrow{padding:8px 0;border-bottom:1px solid var(--line)}
 .checkrow .hd{display:flex;gap:8px;align-items:center;justify-content:space-between;text-transform:capitalize}
 .checkres{font-size:14px;margin-top:6px}.checkres ul{margin:4px 0 0;padding-left:20px;color:#b6c8bd}
+[hidden]{display:none!important}

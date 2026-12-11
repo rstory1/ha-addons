@@ -191,7 +191,7 @@ function renderPlaylists() {
   lib.playlists.forEach((pl) => {
     const d = document.createElement("div");
     d.className = "plcard"; d.dataset.id = pl.id;
-    d.innerHTML = `<b>${esc(pl.name)}</b><span class="muted">${(pl.items || []).length} presets${pl.shuffle ? " · shuffle" : ""}</span>
+    d.innerHTML = `<b>${esc(pl.name)}</b><span class="muted">${(pl.items || []).length} presets${pl.shuffle ? " · shuffle" : ""}${pl.random_seconds ? " · " + fmtRandom(pl.random_seconds) : ""}</span>
       <div class="row"><button class="small primary plplay" type="button">Play</button><button class="small secondary pled" type="button">Edit</button></div>`;
     d.querySelector(".plplay").onclick = () => run(async () => {
       const running = S && S.playlist && S.playlist.playlist_id === pl.id;
@@ -206,7 +206,10 @@ function renderPlaylists() {
   row.appendChild(n);
   markActive();
 }
+function fmtMin(s) { const m = s / 60; return Number.isInteger(m) ? String(m) : m.toFixed(1); }
+function fmtRandom(r) { return `${fmtMin(r[0])}–${fmtMin(r[1])} min`; }
 function playlistEditor(pl) {
+  const rnd = pl && pl.random_seconds ? pl.random_seconds : null;
   const items = (pl && pl.items ? pl.items : []).map((i) => ({ preset_id: i.preset_id, seconds: i.seconds }));
   if (!items.length && lib.presets[0]) items.push({ preset_id: lib.presets[0].id, seconds: 60 });
   const opts = (sel) => lib.presets.map((p) => `<option value="${esc(p.id)}"${p.id === sel ? " selected" : ""}>${esc((p.icon || "") + " " + p.name)}</option>`).join("");
@@ -215,27 +218,42 @@ function playlistEditor(pl) {
     <div id="plItems"></div>
     <button id="plAdd" class="secondary full" type="button">+ Add preset</button>
     <label class="check"><input id="plShuf" type="checkbox"${pl && pl.shuffle ? " checked" : ""}> Shuffle</label>
+    <label class="check"><input id="plRnd" type="checkbox"${rnd ? " checked" : ""}> Random length</label>
+    <div id="plRndBox" class="row"${rnd ? "" : " hidden"}>
+      <label>Min (minutes)<input id="plMin" type="number" min="0.2" max="1440" step="any" inputmode="decimal" value="${rnd ? fmtMin(rnd[0]) : 10}"></label>
+      <label>Max (minutes)<input id="plMax" type="number" min="0.2" max="1440" step="any" inputmode="decimal" value="${rnd ? fmtMin(rnd[1]) : 30}"></label>
+    </div>
     <div class="row"><button id="plNo" type="button">Cancel</button><button id="plOk" class="primary" type="button">Save</button></div>
     ${pl ? '<button id="plDel" class="danger full" type="button">Delete playlist</button>' : ""}`);
   sheetResolve = null;
+  const rndOn = () => sh.querySelector("#plRnd").checked;
   const draw = () => {
+    sh.querySelector("#plRndBox").hidden = !rndOn();
     sh.querySelector("#plItems").innerHTML = items.map((it, i) => `<div class="itemrow">
       <select data-i="${i}" class="ps">${opts(it.preset_id)}</select>
-      <input data-i="${i}" class="pt" type="number" min="1" inputmode="numeric" value="${esc(Math.round(it.seconds))}" aria-label="Seconds">
+      <input data-i="${i}" class="pt"${rndOn() ? " hidden" : ""} type="number" min="1" inputmode="numeric" value="${esc(Math.round(it.seconds))}" aria-label="Seconds">
       <button data-i="${i}" class="rmi danger" type="button" aria-label="Remove">&times;</button></div>`).join("")
-      + '<p class="muted" style="margin:0 0 8px">Seconds each preset plays</p>';
+      + (rndOn() ? '<p class="muted" style="margin:0 0 8px">Each preset plays a random length</p>'
+        : '<p class="muted" style="margin:0 0 8px">Seconds each preset plays</p>');
     sh.querySelectorAll(".ps").forEach((e) => e.onchange = () => { items[+e.dataset.i].preset_id = e.value; });
     sh.querySelectorAll(".pt").forEach((e) => e.oninput = () => { items[+e.dataset.i].seconds = Math.max(1, +e.value || 1); });
     sh.querySelectorAll(".rmi").forEach((e) => e.onclick = () => { items.splice(+e.dataset.i, 1); draw(); });
   };
   draw();
+  sh.querySelector("#plRnd").onchange = draw;
   sh.querySelector("#plAdd").onclick = () => { items.push({ preset_id: (lib.presets[0] || {}).id, seconds: 60 }); draw(); };
   sh.querySelector("#plNo").onclick = () => closeSheet(null);
   sh.querySelector("#plOk").onclick = () => run(async () => {
     const name = sh.querySelector("#plName").value.trim();
     if (!name) { toast("Give the playlist a name."); return; }
     if (!items.length) { toast("Add at least one preset."); return; }
-    const body = { name, items, shuffle: sh.querySelector("#plShuf").checked };
+    let random_seconds = null;
+    if (rndOn()) {
+      const lo = Math.round(+sh.querySelector("#plMin").value * 60), hi = Math.round(+sh.querySelector("#plMax").value * 60);
+      if (!(lo >= 10 && lo <= hi && hi <= 86400)) { toast("Random length: min at least 10 s, max at least min, up to 24 h."); return; }
+      random_seconds = [lo, hi];
+    }
+    const body = { name, items, shuffle: sh.querySelector("#plShuf").checked, random_seconds };
     if (pl) await api(`api/playlists/${encodeURIComponent(pl.id)}`, "PUT", body); else await api("api/playlists", "POST", body);
     closeSheet(null); toast("Playlist saved", "ok"); await loadLib();
   });

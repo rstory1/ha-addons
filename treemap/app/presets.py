@@ -184,11 +184,24 @@ def clean_preset(raw, base=None):
     return out
 
 
+def _clean_random_seconds(v):
+    """None, or [min_s, max_s] ints with 10 <= min <= max <= 86400."""
+    if v is None:
+        return None
+    if not isinstance(v, (list, tuple)) or len(v) != 2 or any(
+            isinstance(x, bool) or not isinstance(x, int) for x in v):
+        raise PresetError("random_seconds must be null or [min_s, max_s] integers")
+    lo, hi = v
+    if not 10 <= lo <= hi <= 86400:
+        raise PresetError("random_seconds must satisfy 10 <= min <= max <= 86400")
+    return [lo, hi]
+
+
 def clean_playlist(raw, store, base=None):
     if not isinstance(raw, dict):
         raise PresetError("playlist must be an object")
     d = dict(base or {})
-    d.update({k: v for k, v in raw.items() if k in ("name", "items", "shuffle")})
+    d.update({k: v for k, v in raw.items() if k in ("name", "items", "shuffle", "random_seconds")})
     name = d.get("name")
     if not isinstance(name, str) or not name.strip():
         raise PresetError("playlist needs a name")
@@ -205,7 +218,8 @@ def clean_playlist(raw, store, base=None):
         if isinstance(s, bool) or not isinstance(s, (int, float)) or s <= 0:
             raise PresetError("seconds must be a positive number")
         clean.append({"preset_id": it["preset_id"], "seconds": float(min(max(s, 1), 86400))})
-    return {"name": name.strip()[:60], "items": clean, "shuffle": bool(d.get("shuffle", False))}
+    return {"name": name.strip()[:60], "items": clean, "shuffle": bool(d.get("shuffle", False)),
+            "random_seconds": _clean_random_seconds(d.get("random_seconds"))}
 
 
 # --------------------------------------------------------------------------
@@ -397,7 +411,9 @@ class PlaylistRunner:
 
     def _play_current(self):
         item = self._playlist["items"][self._order[self._pos]]
-        self._deadline = self.clock() + item["seconds"]
+        rs = self._playlist.get("random_seconds")
+        dur = self.rng.uniform(rs[0], rs[1]) if rs else item["seconds"]
+        self._deadline = self.clock() + dur
         self.apply_fn(self.store.get_preset(item["preset_id"]))
 
     def stop(self):
