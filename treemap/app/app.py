@@ -118,6 +118,10 @@ def validate_config(raw, base):
         if raw["scan_mode"] not in ("gray", "parallel", "sequential"):
             raise ApiError(400, "scan_mode must be gray, parallel or sequential")
         cfg["scan_mode"] = raw["scan_mode"]
+    if "rgbw" in raw:
+        cfg["rgbw"] = bool(raw["rgbw"])
+    if "parallel" in raw:
+        cfg["parallel"] = _num(raw["parallel"], "parallel", 1, 3, int)
     if "rotate" in raw:
         r = _num(raw["rotate"], "rotate", 0, 270, int)
         if r not in (0, 90, 180, 270):
@@ -1641,6 +1645,26 @@ def create_app(config_path=None, captures_dir=None, coords_path=None, background
     @app.get("/api/coords")
     def coords():
         return ctl.coords_json()
+
+    @app.post("/api/import_map")
+    def import_map(body: dict = Body(...)):
+        """Bring a map from another install: {coords_csv, captures: {filename: text}}."""
+        text = body.get("coords_csv")
+        if not isinstance(text, str) or not text.startswith("node,index,x,y,z"):
+            raise ApiError(400, "coords_csv must be a tree_coords.csv file")
+        caps = body.get("captures") or {}
+        for name, data in caps.items():
+            if not re.fullmatch(r"[A-Za-z0-9_.-]+\.(csv|json)", str(name)) or not isinstance(data, str):
+                raise ApiError(400, f"bad capture file {name!r}")
+        ctl.captures_dir.mkdir(parents=True, exist_ok=True)
+        for name, data in caps.items():
+            (ctl.captures_dir / name).write_text(data)
+        tmp = ctl.coords_path.with_suffix(".tmp")
+        tmp.write_text(text)
+        os.replace(tmp, ctl.coords_path)
+        ctl._coords_gen += 1
+        solve_3d.read_coords_csv(ctl.coords_path)  # validates
+        return {"ok": True, "captures": sorted(caps), "points": text.count("\n") - 1}
 
     @app.post("/api/flash")
     def flash(body: dict = Body(...)):
