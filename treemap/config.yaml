@@ -10,7 +10,7 @@ init: false
 startup: application
 boot: auto
 ingress: true
-ingress_port: 8080
+ingress_port: 8642
 panel_icon: mdi:pine-tree
 panel_title: Tree
 host_network: true

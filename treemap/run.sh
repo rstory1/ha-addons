@@ -17,4 +17,4 @@ fi
 # Supervisor API token is in SUPERVISOR_TOKEN; HA Core API via http://supervisor/core/api
 
 bashio::log.info "Starting Tree Lights (data in ${TREEMAP_DATA})"
-exec python3 /app/app.py --host 0.0.0.0 --port 8080
+exec python3 /app/app.py --host 0.0.0.0 --port 8642
