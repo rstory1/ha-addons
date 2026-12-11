@@ -1,0 +1,471 @@
+"""Scene recipes: a small, safe JSON description of a light show, plus an interpreter.
+
+A recipe is data, never code. `validate_recipe()` clamps and normalises it, and
+`render_recipe()` / `Scene` turn it into an effect function f(t, x, y, z, r, theta) -> (N,3)
+floats 0..1, i.e. the same signature as everything in effects.EFFECTS. Everything is a
+pure, vectorised function of t and the LED coordinates (no state between frames).
+
+Recipe format::
+
+    {"name": str, "description": str,
+     "layers": [ {"type": ..., "blend": "add"|"max"|"over"|"multiply", "opacity": 0..1, ...}, ... ]}
+
+Up to 6 layers are composited in order onto black. Layer types and their parameters are
+listed in LAYER_SPECS / SCHEMA_TEXT below (SCHEMA_TEXT is also what the LLM is told).
+`theta` is in radians as passed by effects.render (degrees are auto-detected for safety).
+"""
+
+import json
+import threading
+
+import numpy as np
+
+MAX_LAYERS = 6
+BLENDS = ("add", "max", "over", "multiply")
+
+COLOR_NAMES = {
+    "warm": (255, 147, 41), "white": (255, 255, 255), "red": (255, 0, 0),
+    "green": (0, 255, 0), "blue": (0, 0, 255), "gold": (255, 180, 40),
+    "silver": (200, 200, 210), "orange": (255, 100, 0), "purple": (150, 0, 255),
+    "pink": (255, 80, 160), "cyan": (0, 255, 255), "ice": (150, 200, 255),
+    "candy red": (230, 10, 30), "forest green": (10, 120, 40),
+}
+
+
+# --------------------------------------------------------------------------
+# Parsing helpers (validation side)
+# --------------------------------------------------------------------------
+def parse_color(v):
+    """'#rrggbb' | [r,g,b] 0..255 | a name from COLOR_NAMES -> [r,g,b] ints. ValueError if bad."""
+    if isinstance(v, str):
+        s = v.strip().lower()
+        if s in COLOR_NAMES:
+            return list(COLOR_NAMES[s])
+        h = s.lstrip("#")
+        if s.startswith("#") and len(h) == 6:
+            try:
+                return [int(h[i:i + 2], 16) for i in (0, 2, 4)]
+            except ValueError:
+                pass
+        raise ValueError(f"unknown color {v!r} (use #rrggbb, [r,g,b], or one of: "
+                         + ", ".join(sorted(COLOR_NAMES)) + ")")
+    if isinstance(v, (list, tuple)) and len(v) == 3 and \
+            all(isinstance(c, (int, float)) and not isinstance(c, bool) for c in v):
+        return [int(np.clip(round(c), 0, 255)) for c in v]
+    raise ValueError(f"bad color {v!r} (use #rrggbb, [r,g,b], or a color name)")
+
+
+class _Ctx:
+    """Collects warnings/errors while cleaning one layer."""
+
+    def __init__(self, label, warnings, errors):
+        self.label, self.warnings, self.errors = label, warnings, errors
+
+    def num(self, d, key, lo, hi, default, as_int=False):
+        v = d.get(key, None)
+        if v is None:
+            return default
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not np.isfinite(v):
+            self.warnings.append(f"{self.label}: '{key}' must be a number; using {default}")
+            return default
+        out = min(max(v, lo), hi)
+        if out != v:
+            self.warnings.append(f"{self.label}: '{key}' {v} clamped to {out}")
+        return int(round(out)) if as_int else float(out)
+
+    def choice(self, d, key, options, default):
+        v = d.get(key, None)
+        if v is None:
+            return default
+        if isinstance(v, str) and v.strip().lower() in options:
+            return v.strip().lower()
+        self.warnings.append(f"{self.label}: '{key}' must be one of {list(options)}; using '{default}'")
+        return default
+
+    def color(self, d, key, default):
+        v = d.get(key, None)
+        if v is None:
+            return list(default)
+        try:
+            return parse_color(v)
+        except ValueError as e:
+            self.errors.append(f"{self.label}: '{key}': {e}")
+            return list(default)
+
+    def colors(self, d, key, lo, hi, default):
+        v = d.get(key, None)
+        if v is None:
+            return [list(c) for c in default]
+        if not isinstance(v, list):
+            self.errors.append(f"{self.label}: '{key}' must be a list of {lo}-{hi} colors")
+            return [list(c) for c in default]
+        if len(v) > hi:
+            self.warnings.append(f"{self.label}: '{key}' truncated to {hi} colors")
+            v = v[:hi]
+        out = []
+        for c in v:
+            try:
+                out.append(parse_color(c))
+            except ValueError as e:
+                self.errors.append(f"{self.label}: '{key}': {e}")
+        if len(out) < lo and not self.errors:
+            self.errors.append(f"{self.label}: '{key}' needs at least {lo} colors")
+        return out or [list(c) for c in default]
+
+
+def _clean_solid(d, c):
+    return {"color": c.color(d, "color", COLOR_NAMES["warm"])}
+
+
+def _clean_height_gradient(d, c):
+    raw = d.get("stops")
+    stops = []
+    if raw is None:
+        stops = [[0.0, list(COLOR_NAMES["forest green"])], [1.0, list(COLOR_NAMES["gold"])]]
+    elif not isinstance(raw, list) or len(raw) < 2:
+        c.errors.append(f"{c.label}: 'stops' must be a list of 2-6 [pos, color] pairs")
+        stops = [[0.0, list(COLOR_NAMES["warm"])], [1.0, list(COLOR_NAMES["warm"])]]
+    else:
+        if len(raw) > 6:
+            c.warnings.append(f"{c.label}: 'stops' truncated to 6")
+            raw = raw[:6]
+        for s in raw:
+            if not (isinstance(s, (list, tuple)) and len(s) == 2):
+                c.errors.append(f"{c.label}: each stop must be [pos, color]")
+                continue
+            pos = s[0]
+            if isinstance(pos, bool) or not isinstance(pos, (int, float)) or not np.isfinite(pos):
+                c.errors.append(f"{c.label}: stop position {pos!r} must be a number 0..1")
+                continue
+            p = min(max(float(pos), 0.0), 1.0)
+            if p != pos:
+                c.warnings.append(f"{c.label}: stop position {pos} clamped to {p}")
+            try:
+                stops.append([p, parse_color(s[1])])
+            except ValueError as e:
+                c.errors.append(f"{c.label}: stop color: {e}")
+        stops.sort(key=lambda s: s[0])
+    return {"stops": stops, "scroll_speed": c.num(d, "scroll_speed", -1, 1, 0.0)}
+
+
+def _clean_band(d, c):
+    return {"axis": c.choice(d, "axis", ("z", "x", "y", "r"), "z"),
+            "motion": c.choice(d, "motion", ("sweep", "bounce", "static"), "sweep"),
+            "position": c.num(d, "position", 0, 1, 0.5),
+            "speed": c.num(d, "speed", 0, 2, 0.2),
+            "width": c.num(d, "width", 0.02, 0.5, 0.15),
+            "softness": c.num(d, "softness", 0, 1, 0.5),
+            "color": c.color(d, "color", COLOR_NAMES["warm"])}
+
+
+def _clean_spiral(d, c):
+    return {"colors": c.colors(d, "colors", 2, 4, [COLOR_NAMES["candy red"], COLOR_NAMES["white"]]),
+            "turns": c.num(d, "turns", 0.5, 8, 2.0),
+            "speed": c.num(d, "speed", -2, 2, 0.2),
+            "sharpness": c.num(d, "sharpness", 0, 1, 0.7),
+            "arms": c.num(d, "arms", 1, 6, 1, as_int=True)}
+
+
+def _clean_rotating_plane(d, c):
+    return {"color": c.color(d, "color", COLOR_NAMES["gold"]),
+            "speed": c.num(d, "speed", -2, 2, 0.2),
+            "width": c.num(d, "width", 5, 180, 40.0),
+            "softness": c.num(d, "softness", 0, 1, 0.5)}
+
+
+def _clean_twinkle(d, c):
+    return {"color": c.color(d, "color", COLOR_NAMES["warm"]),
+            "density": c.num(d, "density", 0, 1, 0.3),
+            "speed": c.num(d, "speed", 0.1, 5, 1.0),
+            "min": c.num(d, "min", 0, 1, 0.2)}
+
+
+def _clean_snow(d, c):
+    return {"color": c.color(d, "color", COLOR_NAMES["white"]),
+            "density": c.num(d, "density", 0, 1, 0.5),
+            "fall_speed": c.num(d, "fall_speed", 0.05, 1, 0.15),
+            "flake_size": c.num(d, "flake_size", 0.02, 0.2, 0.06)}
+
+
+def _clean_fire(d, c):
+    return {"intensity": c.num(d, "intensity", 0, 1, 0.8),
+            "speed": c.num(d, "speed", 0.1, 4, 1.0),
+            "base_color": c.color(d, "base_color", (255, 140, 20)),
+            "tip_color": c.color(d, "tip_color", (200, 30, 0))}
+
+
+def _clean_pulse(d, c):
+    return {"color": c.color(d, "color", COLOR_NAMES["warm"]),
+            "period_s": c.num(d, "period_s", 0.5, 20, 4.0),
+            "min": c.num(d, "min", 0, 1, 0.2)}
+
+
+def _clean_rainbow(d, c):
+    return {"axis": c.choice(d, "axis", ("z", "theta"), "z"),
+            "speed": c.num(d, "speed", -2, 2, 0.1),
+            "cycles": c.num(d, "cycles", 0.5, 4, 1.0)}
+
+
+CLEANERS = {"solid": _clean_solid, "height_gradient": _clean_height_gradient, "band": _clean_band,
+            "spiral": _clean_spiral, "rotating_plane": _clean_rotating_plane,
+            "twinkle": _clean_twinkle, "snow": _clean_snow, "fire": _clean_fire,
+            "pulse": _clean_pulse, "rainbow": _clean_rainbow}
+LAYER_TYPES = tuple(CLEANERS)
+
+
+def validate_recipe(obj):
+    """Return (clean_recipe, warnings). Clamps numbers, normalises colors to [r,g,b],
+    fills defaults. Raises ValueError (message lists every problem) if unusable."""
+    if isinstance(obj, str):
+        try:
+            obj = json.loads(obj)
+        except ValueError as e:
+            raise ValueError(f"recipe is not valid JSON: {e}")
+    if not isinstance(obj, dict):
+        raise ValueError("recipe must be a JSON object with a 'layers' list")
+    warnings, errors = [], []
+    layers_in = obj.get("layers")
+    if not isinstance(layers_in, list) or not layers_in:
+        raise ValueError("recipe needs a non-empty 'layers' list")
+    if len(layers_in) > MAX_LAYERS:
+        warnings.append(f"only the first {MAX_LAYERS} layers are used ({len(layers_in)} given)")
+        layers_in = layers_in[:MAX_LAYERS]
+    layers = []
+    for i, ly in enumerate(layers_in):
+        label = f"layer {i + 1}"
+        if not isinstance(ly, dict):
+            errors.append(f"{label}: must be an object")
+            continue
+        typ = ly.get("type")
+        if not isinstance(typ, str) or typ.strip().lower() not in CLEANERS:
+            errors.append(f"{label}: unknown type {typ!r} (valid: {', '.join(LAYER_TYPES)})")
+            continue
+        typ = typ.strip().lower()
+        label = f"layer {i + 1} ({typ})"
+        c = _Ctx(label, warnings, errors)
+        clean = {"type": typ,
+                 "blend": c.choice(ly, "blend", BLENDS, "add"),
+                 "opacity": c.num(ly, "opacity", 0, 1, 1.0)}
+        clean.update(CLEANERS[typ](ly, c))
+        layers.append(clean)
+    if errors:
+        raise ValueError("; ".join(errors))
+    name = obj.get("name")
+    name = name.strip()[:60] if isinstance(name, str) and name.strip() else "Untitled scene"
+    desc = obj.get("description")
+    desc = desc.strip()[:300] if isinstance(desc, str) else ""
+    return {"name": name, "description": desc, "layers": layers}, warnings
+
+
+# --------------------------------------------------------------------------
+# Rendering helpers
+# --------------------------------------------------------------------------
+def _smoothstep(e0, e1, v):
+    e1 = np.maximum(e1, e0 + 1e-4)
+    t = np.clip((v - e0) / (e1 - e0), 0.0, 1.0)
+    return t * t * (3 - 2 * t)
+
+
+def _hsv_to_rgb(h):
+    """Fully saturated, full-value hue (N,) 0..1 -> (N,3)."""
+    h6 = (h % 1.0) * 6.0
+    return np.clip(np.stack([np.abs(h6 - 3) - 1, 2 - np.abs(h6 - 2), 2 - np.abs(h6 - 4)], axis=-1), 0, 1)
+
+
+def _c01(rgb):
+    return np.asarray(rgb, float) / 255.0
+
+
+def _hash01(i, k):
+    """Cheap deterministic hash of float arrays -> [0,1)."""
+    s = np.sin(i * 12.9898 + k * 78.233) * 43758.5453
+    return s - np.floor(s)
+
+
+def _axis_value(axis, x, y, z, r):
+    """Coordinate along `axis`, normalised to 0..1 over the LEDs given."""
+    if axis == "z":
+        return z
+    v = {"x": x, "y": y, "r": r}[axis]
+    lo, hi = float(np.min(v)), float(np.max(v))
+    return (v - lo) / (hi - lo) if hi - lo > 1e-9 else np.zeros_like(v)
+
+
+def _cyclic_palette(u, pos, cols):
+    """Interpolate colors `cols` (K,3) at positions `pos` (K,), wrapping around u in [0,1)."""
+    p = np.concatenate([[pos[-1] - 1.0], pos, [pos[0] + 1.0]])
+    cc = np.concatenate([cols[-1:], cols, cols[:1]])
+    u = u % 1.0
+    return np.stack([np.interp(u, p, cc[:, k]) for k in range(3)], axis=-1)
+
+
+# --------------------------------------------------------------------------
+# Layer renderers: each returns (rgb (N,3) 0..1, alpha (N,) 0..1)
+# --------------------------------------------------------------------------
+def _r_solid(L, t, x, y, z, r, th):
+    return np.tile(_c01(L["color"]), (len(z), 1)), np.ones(len(z))
+
+
+def _r_height_gradient(L, t, x, y, z, r, th):
+    pos = np.array([s[0] for s in L["stops"]], float)
+    cols = np.array([_c01(s[1]) for s in L["stops"]])
+    if L["scroll_speed"] != 0:
+        rgb = _cyclic_palette(z - L["scroll_speed"] * t, pos, cols)
+    else:
+        rgb = np.stack([np.interp(z, pos, cols[:, k]) for k in range(3)], axis=-1)
+    return rgb, np.ones(len(z))
+
+
+def _r_band(L, t, x, y, z, r, th):
+    v = _axis_value(L["axis"], x, y, z, r)
+    w = L["width"]
+    ph = t * L["speed"]
+    if L["motion"] == "static":
+        c = L["position"]
+    elif L["motion"] == "bounce":
+        c = 1.0 - abs(2.0 * (ph % 1.0) - 1.0)
+    else:
+        c = (ph % 1.0) * (1.0 + w) - w / 2.0           # enters and leaves fully
+    d = np.abs(v - c)
+    half = w / 2.0
+    a = 1.0 - _smoothstep(half * (1.0 - L["softness"]), half, d)
+    return np.tile(_c01(L["color"]), (len(z), 1)), a
+
+
+def _r_spiral(L, t, x, y, z, r, th):
+    cols = np.array([_c01(c) for c in L["colors"]])
+    k = len(cols)
+    p = (L["arms"] * th / (2 * np.pi) + L["turns"] * z - L["speed"] * t) % 1.0
+    pos = p * k
+    i = np.floor(pos).astype(int) % k
+    f = pos - np.floor(pos)
+    s = L["sharpness"]
+    f2 = _smoothstep(0.5 * s, 1.0 - 0.5 * s, f) if s < 1.0 else (f >= 0.5).astype(float)
+    # hard edges sit at f = 0 / 0.5 boundaries: blend from colour i to i+1 around f = 1
+    rgb = cols[i] * (1 - f2)[:, None] + cols[(i + 1) % k] * f2[:, None]
+    return rgb, np.ones(len(z))
+
+
+def _r_rotating_plane(L, t, x, y, z, r, th):
+    a0 = L["speed"] * t * 2 * np.pi
+    dd = (th - a0 + np.pi / 2) % np.pi - np.pi / 2           # plane through trunk: period pi
+    half = np.radians(L["width"]) / 2.0
+    a = 1.0 - _smoothstep(half * (1.0 - L["softness"]), half, np.abs(dd))
+    return np.tile(_c01(L["color"]), (len(z), 1)), a
+
+
+def _r_twinkle(L, t, x, y, z, r, th):
+    n = len(z)
+    idx = np.arange(n, dtype=float)
+    period = 1.5 + 3.5 * _hash01(idx, 0.37)                  # 1.5..5 s per LED at speed 1
+    u = t * L["speed"] / period + _hash01(idx, 1.91)
+    k = np.floor(u)
+    f = u - k
+    active = _hash01(idx, k + 5.123) < L["density"]
+    env = np.sin(np.pi * f) ** 2 * active
+    a = L["min"] + (1.0 - L["min"]) * env
+    return np.tile(_c01(L["color"]), (n, 1)), a
+
+
+_SNOW_CACHE = {}
+
+
+def _snow_flakes(m):
+    if m not in _SNOW_CACHE:
+        rng = np.random.default_rng(777)
+        _SNOW_CACHE[m] = (rng.random(m), rng.random(m) * 2 * np.pi, rng.uniform(0.7, 1.3, m))
+    return _SNOW_CACHE[m]
+
+
+def _r_snow(L, t, x, y, z, r, th):
+    m = 6 + int(round(L["density"] * 44))
+    phase, ang, mult = _snow_flakes(m)
+    zf = 1.0 - ((phase + L["fall_speed"] * mult * t) % 1.0)  # (M,) falling top -> bottom
+    dz = (z[:, None] - zf[None, :]) / L["flake_size"]
+    da = np.abs((th[:, None] - ang[None, :] + np.pi) % (2 * np.pi) - np.pi) / (0.35 + 4.0 * L["flake_size"])
+    a = np.exp(-0.5 * (dz * dz + da * da)).max(axis=1)
+    return np.tile(_c01(L["color"]), (len(z), 1)), a
+
+
+def _r_fire(L, t, x, y, z, r, th):
+    n = len(z)
+    idx = np.arange(n, dtype=float)
+    p1, p2, p3 = (_hash01(idx, s) * 2 * np.pi for s in (2.1, 4.7, 8.3))
+    w = 2 * np.pi * L["speed"] * t
+    noise = 0.5 + 0.5 * (0.5 * np.sin(1.1 * w + p1 + 7 * z) + 0.3 * np.sin(2.3 * w + p2 + 13 * z)
+                         + 0.2 * np.sin(4.7 * w + p3))
+    amp = 0.25 + 0.6 * (1.0 - z)                              # stronger flicker at the bottom
+    level = np.clip(L["intensity"] * (1.0 - 0.7 * z) * (1.0 - amp * (1.0 - noise)), 0, 1)
+    mix = np.clip(z + (0.5 - noise) * 0.25, 0, 1)             # hotter low, cooler/redder high
+    rgb = _c01(L["base_color"]) * (1 - mix)[:, None] + _c01(L["tip_color"]) * mix[:, None]
+    return rgb, level
+
+
+def _r_pulse(L, t, x, y, z, r, th):
+    a = L["min"] + (1.0 - L["min"]) * (0.5 - 0.5 * np.cos(2 * np.pi * t / L["period_s"]))
+    return np.tile(_c01(L["color"]), (len(z), 1)), np.full(len(z), a)
+
+
+def _r_rainbow(L, t, x, y, z, r, th):
+    base = z if L["axis"] == "z" else th / (2 * np.pi)
+    return _hsv_to_rgb(base * L["cycles"] - L["speed"] * t), np.ones(len(z))
+
+
+RENDERERS = {"solid": _r_solid, "height_gradient": _r_height_gradient, "band": _r_band,
+             "spiral": _r_spiral, "rotating_plane": _r_rotating_plane, "twinkle": _r_twinkle,
+             "snow": _r_snow, "fire": _r_fire, "pulse": _r_pulse, "rainbow": _r_rainbow}
+
+
+def _blend(canvas, rgb, a, mode, opacity):
+    a = np.clip(a, 0.0, 1.0)[:, None] * opacity
+    if mode == "add":
+        return canvas + rgb * a
+    if mode == "max":
+        return np.maximum(canvas, rgb * a)
+    if mode == "over":
+        return canvas * (1.0 - a) + rgb * a
+    return canvas * (1.0 - a) + canvas * rgb * a              # multiply
+
+
+def render_recipe(recipe, t, x, y, z, r, theta):
+    """Render a *validated* recipe -> (N,3) floats in 0..1."""
+    x, y, z, r, theta = (np.asarray(v, float) for v in (x, y, z, r, theta))
+    if theta.size and np.max(np.abs(theta)) > 2 * np.pi + 1e-6:   # degrees slipped in
+        theta = np.radians(theta)
+    canvas = np.zeros((len(z), 3))
+    for L in recipe["layers"]:
+        rgb, a = RENDERERS[L["type"]](L, float(t), x, y, z, r, theta)
+        canvas = _blend(canvas, rgb, a, L["blend"], L["opacity"])
+    return np.clip(np.nan_to_num(canvas), 0.0, 1.0)
+
+
+# --------------------------------------------------------------------------
+# The live "scene" effect (holds the currently loaded recipe)
+# --------------------------------------------------------------------------
+DEFAULT_RECIPE = {"name": "Warm glow", "description": "Steady warm white.",
+                  "layers": [{"type": "solid", "color": "warm", "opacity": 0.8}]}
+
+
+class Scene:
+    """Thread-safe holder of the active recipe; `effect` has the EFFECTS signature."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._recipe, _ = validate_recipe(DEFAULT_RECIPE)
+
+    def set(self, recipe):
+        clean, warnings = validate_recipe(recipe)
+        with self._lock:
+            self._recipe = clean
+        return clean, warnings
+
+    def get(self):
+        with self._lock:
+            return self._recipe
+
+    def effect(self, t, x, y, z, r, theta):
+        """Scene from prompt: renders the currently loaded scene recipe."""
+        return render_recipe(self.get(), t, x, y, z, r, theta)
+
+
+ACTIVE = Scene()

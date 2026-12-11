@@ -1,0 +1,80 @@
+"use strict";
+/* Dev-only API mock. Active only when the page URL has ?mock=1. Stubs the Wave 2 endpoints with sample data so the UI
+   can be reviewed before the backend has them; any other URL falls through to the real fetch. */
+(function () {
+  if (!/[?&]mock=1\b/.test(location.search)) return;
+  const realFetch = window.fetch.bind(window);
+  const P = (id, name, icon, extra) => Object.assign({ id, name, icon, kind: "effect", builtin: true, favorite: false, brightness: 0.6 }, extra || {});
+  const presets = [
+    P("classic-warm-white", "Classic warm white", "🕯️", { favorite: true }), P("warm-twinkle", "Warm twinkle", "✨", { kind: "scene", favorite: true }),
+    P("multicolor-classic", "Multicolor classic", "🎄", { kind: "scene" }), P("red-green-alternating", "Red / green", "🔴", { kind: "scene" }),
+    P("gold-shimmer", "Gold shimmer", "🌟", { kind: "scene" }), P("icy-blue", "Icy blue", "🧊", { kind: "scene" }),
+    P("snowfall", "Snowfall", "❄️", { kind: "scene", favorite: true }), P("fireplace-glow", "Fireplace glow", "🔥", { kind: "scene" }),
+    P("rainbow-spin", "Rainbow spin", "🌈"), P("candy-cane-spiral", "Candy cane spiral", "🍭"), P("party", "Party", "🎉", { kind: "scene" }),
+    P("aurora", "Aurora", "🌌", { kind: "scene" }), P("my-1", "Porch night", "🎬", { kind: "scene", builtin: false }),
+  ];
+  const playlists = [{ id: "pl1", name: "Evening mix", shuffle: false, items: [{ preset_id: "warm-twinkle", seconds: 120 }, { preset_id: "snowfall", seconds: 90 }] }];
+  let schedules = [
+    { id: "s1", name: "Evenings", enabled: true, days: [0, 1, 2, 3, 4, 5, 6], on: { type: "sunset", offset_min: -15 }, off: { type: "time", time: "23:00", offset_min: 0 }, target: { preset_id: "warm-twinkle" } },
+    { id: "s2", name: "Weekend show", enabled: false, days: [4, 5], on: { type: "time", time: "18:30", offset_min: 0 }, off: { type: "sunrise", offset_min: 0 }, target: { playlist_id: "pl1" } },
+  ];
+  const state = { power: true, current: { kind: "preset", id: "warm-twinkle", name: "Warm twinkle" }, brightness: 0.65, speed: 1, preview_only: false, mapped: true, mqtt: "connected", playlist: null,
+    next_event: { time: new Date(Date.now() + 3 * 3600e3).toISOString(), action: "off", schedule_name: "Evenings" } };
+  const status = { mode: "idle", progress: { done: 0, total: 0, detected: 0, view: "", label: "", eta_s: null }, fps: 15, effect: null, params: { brightness: 0.65, speed: 1, gamma: 2.2, color: [255, 147, 41] }, last_error: null,
+    views: { front: { exists: true, detected: 241, total: 300, modified: 1 }, right: { exists: true, detected: 228, total: 300, modified: 2 }, back: { exists: false, detected: 0, total: 0 }, left: { exists: false, detected: 0, total: 0 } },
+    refine: null, has_coords: true, n_nodes: 2 };
+  const config = { nodes: [{ name: "A", ip: "192.168.1.50", count: 150 }, { name: "B", ip: "192.168.1.51", count: 150 }], camera_index: 0, udp_port: 21324, settle_ms: 250, threshold: 40, rotate: 0, scan_mode: "gray",
+    llm_model: "claude-sonnet-5-5", location: { lat: 41.6611, lon: -91.5302, tz: "America/Chicago" }, mqtt: { enabled: true }, default_preset: "classic-warm-white" };
+  const N = 300, pts = [];
+  for (let i = 0; i < N; i++) {
+    const t = i / N, z = t * 2, r = (1 - t) * 0.9 + 0.05, a = i * 0.9;
+    pts.push({ node: i < 150 ? "A" : "B", index: i % 150, x: r * Math.cos(a), y: r * Math.sin(a), z, interp: false });
+  }
+  let tick = 0;
+  function frame() {
+    tick++; const b = new Uint8Array(N * 3);
+    for (let i = 0; i < N; i++) {
+      const k = (Math.sin(tick * 0.15 + i * 0.7) + 1) / 2, c = state.power ? 1 : 0;
+      b[i * 3] = c * (200 + 55 * k) | 0; b[i * 3 + 1] = c * (130 + 60 * k) | 0; b[i * 3 + 2] = c * (40 + 30 * (1 - k)) | 0;
+    }
+    let s = ""; for (let i = 0; i < b.length; i++) s += String.fromCharCode(b[i]);
+    return { seq: tick, n: N, rgb_b64: btoa(s) };
+  }
+  let sid = 0;
+  const setCur = (id) => { const p = presets.find((x) => x.id === id); state.current = { kind: "preset", id, name: p ? p.name : id }; state.power = true; state.playlist = null; };
+  const routes = {
+    "GET state": () => state, "POST power": (b) => { state.power = !!b.on; return state; }, "POST handback": () => { state.power = true; state.playlist = null; return state; },
+    "GET presets": () => ({ presets, playlists }), "POST presets": (b) => { const p = P("u" + Date.now(), b.name || "New", "🎬", { kind: "scene", builtin: false }); presets.push(p); return p; },
+    "POST preview_only": (b) => { state.preview_only = !!b.on; return state; },
+    "GET frame": () => frame(), "GET coords": () => ({ nodes: ["A", "B"], colors: ["#f00", "#0f0"], points: pts }),
+    "GET schedules": () => ({ schedules }), "POST schedules": (b) => { const s = Object.assign({ id: "s" + Date.now() }, b); schedules.push(s); return s; },
+    "GET config": () => config, "POST config": (b) => Object.assign(config, b), "GET status": () => status,
+    "POST test_nodes": () => ({ nodes: [{ name: "A", ip: "192.168.1.50", ok: true, version: "0.15.0", count: 150, count_match: true, configured_count: 150, rgbw: false }, { name: "B", ip: "192.168.1.51", ok: true, version: "0.15.0", count: 150, count_match: true, configured_count: 150, rgbw: false }] }),
+    "POST scan": () => ({ devices: [] }), "POST find_camera": () => ({ cameras: [] }), "POST stop": () => ({ ok: true }), "POST clear_error": () => ({ ok: true }),
+    "GET llm/key": () => ({ set: true, hint: "...a1b2", source: "file" }), "GET effects": () => ({ effects: [{ name: "twinkle", description: "Random sparkles" }, { name: "sweep", description: "Rising band" }], params: status.params }),
+    "POST effects/params": (b) => { if (b.brightness != null) state.brightness = b.brightness; if (b.speed != null) state.speed = b.speed; return status.params; },
+    "GET scenes": () => ({ scenes: [] }), "GET scene/current": () => ({ prompt: "", recipe: { name: "Warm twinkle", layers: [] } }),
+    "POST scene/generate": (b) => ({ recipe: { name: "Snowy gold", description: b.prompt }, warnings: [] }),
+    "POST phonemap/start": () => ({ session_id: "mock" + (++sid), steps_total: 6, settle_ms: 150, leds_total: 300 }),
+    "POST solve": () => ({ count: 300, views_used: ["front", "right"], nodes: [{ node: "A", leds: 150, seen_1plus: 140, seen_2plus: 120, interpolated: 10, never_seen: 0 }, { node: "B", leds: 150, seen_1plus: 138, seen_2plus: 118, interpolated: 12, never_seen: 0 }] }),
+  };
+  window.fetch = async function (url, opt) {
+    const u = new URL(url, location.href), m = (opt && opt.method) || "GET", tail = u.pathname.replace(/^.*\/api\//, "");
+    if (!/\/api\//.test(u.pathname)) return realFetch(url, opt);
+    const body = opt && opt.body ? JSON.parse(opt.body) : {};
+    let key = m + " " + tail, out;
+    let mm;
+    if ((mm = /^POST presets\/([^/]+)\/play$/.exec(key))) { setCur(decodeURIComponent(mm[1])); out = state; }
+    else if ((mm = /^POST presets\/([^/]+)\/favorite$/.exec(key))) { const p = presets.find((x) => x.id === mm[1]); if (p) p.favorite = !!body.favorite; out = p; }
+    else if ((mm = /^POST playlists\/([^/]+)\/play$/.exec(key))) { state.playlist = { playlist_id: mm[1], index: 0, preset_id: "warm-twinkle", remaining_s: 100 }; out = state; }
+    else if (key === "POST playlists/stop") { state.playlist = null; out = state; }
+    else if ((mm = /^PUT schedules\/(.+)$/.exec(key))) { const s = schedules.find((x) => x.id === mm[1]); Object.assign(s, body); out = s; }
+    else if (/^(PUT|DELETE|POST) (presets|playlists|schedules)/.test(key)) out = {};
+    else if (/^POST phonemap\/step$/.test(key)) { const n = body.n; out = n === 0 ? { step: 0, kind: "dark", leds: "all_off" } : n === 1 ? { step: 1, kind: "mask", leds: "all_on" } : { step: n, kind: "par", leds: [{ node: 0, index: n, color: [255, 0, 0] }, { node: 0, index: n + 50, color: [0, 255, 0] }, { node: 0, index: n + 100, color: [0, 0, 255] }] }; }
+    else if (/^POST phonemap\/(finish|cancel)$/.test(key)) out = { ok: true, csv: "mock.csv", rows: 300 };
+    else if (routes[key]) out = routes[key](body);
+    else return new Response(JSON.stringify({ detail: "mock: not implemented " + key }), { status: 404, headers: { "Content-Type": "application/json" } });
+    return new Response(JSON.stringify(out), { status: 200, headers: { "Content-Type": "application/json" } });
+  };
+  console.info("dev_mock active");
+})();

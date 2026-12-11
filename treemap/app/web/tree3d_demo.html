@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tree3D demo</title>
+<style>
+  html,body{margin:0;height:100%;background:#05060d;color:#cfd3e6;font:14px system-ui,sans-serif}
+  #c{display:block;width:100%;height:100vh}
+  #hud{position:fixed;left:8px;top:6px;opacity:.6;pointer-events:none}
+</style></head><body>
+<canvas id="c"></canvas><div id="hud">Tree3D demo - drag to rotate, wheel/pinch to zoom<br>
+<span id="mode"></span></div>
+<script src="tree3d.js"></script>
+<script>
+  // synthetic cone: 400 bulbs on a spiral, z in 0..1, radius shrinking with height
+  const N = 400, pts = [];
+  for (let i = 0; i < N; i++) {
+    const u = i / (N - 1), z = u, r = 0.35 * (1 - z) + 0.02, a = u * 2 * Math.PI * 11;
+    pts.push({ node: "A", index: i, x: r * Math.cos(a), y: r * Math.sin(a), z });
+  }
+  pts[7].x = NaN; // exercise missing-coord handling
+  const hsv = (h, s, v) => { const f = (n, k = (n + h * 6) % 6) => v - v * s * Math.max(Math.min(k, 4 - k, 1), 0);
+    return [f(5), f(3), f(1)].map((x) => Math.round(x * 255)); };
+  let seq = 0;
+  function frame() {
+    const t = performance.now() / 1000, buf = new Uint8Array(N * 3);
+    for (let i = 0; i < N; i++) {
+      const u = i / (N - 1), c = hsv((u * 1.5 - t * 0.15) % 1 + 1, 1, 1);
+      const pulse = 0.35 + 0.65 * Math.pow(0.5 + 0.5 * Math.sin(u * 40 - t * 4), 3);
+      buf.set(c.map((v) => v * pulse), i * 3);
+    }
+    let s = ""; for (let i = 0; i < buf.length; i++) s += String.fromCharCode(buf[i]);
+    return { seq: ++seq, n: N, rgb: btoa(s) };
+  }
+  const q = new URLSearchParams(location.search);
+  if (q.get("empty")) { document.getElementById("mode").textContent = "empty coords"; }
+  Tree3D.mount(document.getElementById("c"), {
+    getCoords: () => q.get("empty") ? Promise.reject(new Error("none")) : Promise.resolve({ count: N, points: pts }),
+    getFrame: () => Promise.resolve(frame()),
+  });
+</script></body></html>

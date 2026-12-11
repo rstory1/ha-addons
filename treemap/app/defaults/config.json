@@ -1,0 +1,10 @@
+{
+  "nodes": [
+    {"name": "A", "ip": "192.168.1.50", "count": 300},
+    {"name": "B", "ip": "192.168.1.51", "count": 300}
+  ],
+  "camera_index": 0,
+  "udp_port": 21324,
+  "settle_ms": 250,
+  "views": ["front", "right", "back", "left"]
+}

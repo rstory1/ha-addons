@@ -1,0 +1,28 @@
+name: Tree Lights
+slug: treemap
+version: "0.1.0"
+description: Camera-map a WLED Christmas tree and run effects / Claude scenes on it.
+url: https://github.com/rstory1/ha-addons
+arch:
+  - amd64
+  - aarch64
+init: false
+startup: application
+boot: auto
+ingress: true
+ingress_port: 8080
+panel_icon: mdi:pine-tree
+panel_title: Tree
+host_network: true
+video: true
+homeassistant_api: true
+services:
+  - mqtt:want
+options:
+  anthropic_api_key: ""
+  wled_ip: ""
+  log_level: info
+schema:
+  anthropic_api_key: password?
+  wled_ip: str?
+  log_level: list(debug|info|warning|error)?

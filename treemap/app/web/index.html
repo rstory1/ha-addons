@@ -1,0 +1,328 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>Tree mapper</title>
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Tree">
+<meta name="theme-color" content="#08130e">
+<link rel="stylesheet" href="static/style.css">
+</head>
+<body>
+<div id="offline" class="offline" hidden>Can't reach the tree controller. Retrying...</div>
+<div id="toasts" aria-live="polite"></div>
+
+<main id="main">
+<!-- ============================ PLAY ============================ -->
+<section id="tab-play" class="tab active">
+  <div class="hero">
+    <button id="powerBtn" class="power" type="button" aria-pressed="false" aria-label="Power">
+      <svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true"><path d="M12 3v9" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" fill="none"/><path d="M6.6 6.8a8 8 0 1 0 10.8 0" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" fill="none"/></svg>
+      <span id="powerTxt">Off</span>
+    </button>
+    <label class="bright">
+      <span class="lbl">Brightness <output id="o-bright">--</output></span>
+      <input id="s-bright" type="range" min="0" max="1" step="0.01" aria-label="Brightness">
+    </label>
+  </div>
+
+  <div class="treebox">
+    <canvas id="tree3d" aria-label="Live 3D tree"></canvas>
+    <button id="previewChip" class="pchip" type="button" aria-pressed="false">Preview only</button>
+    <div id="mqttDot" class="mdot" title="Home Assistant link"></div>
+  </div>
+
+  <div class="nowrow">
+    <div class="now"><span class="muted">Now playing</span><b id="nowText">--</b></div>
+    <button id="handback" class="small ghost" type="button">Hand back to WLED</button>
+  </div>
+
+  <div id="favWrap" hidden>
+    <h3>Favorites</h3>
+    <div id="favRow" class="hrow"></div>
+  </div>
+
+  <div id="presetGroups"></div>
+  <div class="row two">
+    <button id="saveCurrent" class="secondary grow" type="button">Save current as preset</button>
+  </div>
+  <p class="muted tip">Tip: press and hold a card for favorites or delete.</p>
+
+  <h3>Playlists</h3>
+  <div id="plRow" class="hrow"></div>
+
+  <div class="card" id="sceneCard">
+    <h2>Describe a scene</h2>
+    <textarea id="scenePrompt" rows="3" placeholder="slow falling snow with gold sparkles near the top"></textarea>
+    <div id="sceneChips" class="chips"></div>
+    <div class="row">
+      <button id="sceneCreate" class="primary grow" type="button">Create</button>
+      <button id="sceneRefine" class="secondary grow" type="button">Tweak this scene</button>
+    </div>
+    <div id="sceneState" class="muted slot"></div>
+    <div id="sceneInfo"></div>
+    <button id="sceneSavePreset" class="secondary full" type="button" hidden>Save as preset</button>
+    <details id="oldScenes">
+      <summary>Older saved scenes</summary>
+      <div id="sceneList"></div>
+    </details>
+  </div>
+
+  <div class="card">
+    <label class="slider"><span class="lbl">Speed <output id="o-speed">--</output></span>
+      <input id="s-speed" type="range" min="0.1" max="3" step="0.05" aria-label="Speed"></label>
+  </div>
+</section>
+
+<!-- ============================ SCHEDULE ============================ -->
+<section id="tab-schedule" class="tab">
+  <div class="card next">
+    <span class="muted">Next</span>
+    <b id="nextText">Nothing scheduled</b>
+  </div>
+  <div id="schedList"></div>
+  <button id="schedAdd" class="primary full" type="button">+ Add schedule</button>
+  <p class="muted tip">Home Assistant automations work too: the tree shows up there as a light (when MQTT is connected).</p>
+</section>
+
+<!-- ============================ MAP ============================ -->
+<section id="tab-map" class="tab">
+  <ol id="dots" class="dots" aria-label="Progress"></ol>
+
+  <div class="step" id="step-1">
+    <div class="card">
+      <h2>1. Check the lights</h2>
+      <p class="muted">Make sure every string answers before you start. Flash patterns confirm each node is on.</p>
+      <button id="wizTest" class="secondary full" type="button">Test nodes</button>
+      <div id="wizNodes"></div>
+    </div>
+    <button class="primary full wnext" data-go="2" type="button">Next: choose a camera</button>
+  </div>
+
+  <div class="step" id="step-2" hidden>
+    <div class="card">
+      <h2>2. Pick a camera</h2>
+      <div class="choice">
+        <button id="chPhone" type="button" data-mode="phone"><b>This phone</b><small>Best quality. Needs the secure (HTTPS / Tailscale) address.</small></button>
+        <button id="chDroid" type="button" data-mode="droidcam"><b>DroidCam</b><small>Uses the camera the server already sees.</small></button>
+      </div>
+      <div id="httpsNote" class="note" hidden>
+        <b>The phone camera needs HTTPS.</b>
+        <p>Browsers only allow camera access on a secure address. Open this page from the Tailscale HTTPS address
+        (https://&hellip;.ts.net) on your phone and try again, or use DroidCam instead.</p>
+        <button id="useDroid" class="secondary" type="button">Use DroidCam instead</button>
+      </div>
+      <div id="droidBox" hidden>
+        <label>DroidCam URL or camera index
+          <input id="wizCam" type="text" placeholder="0 or http://PHONE-IP:4747/video" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+        <div class="row"><button id="wizFindCam" class="secondary grow" type="button">Find camera</button></div>
+        <div id="camResults" class="camgrid"></div>
+        <p class="muted">Dim the room and lock exposure in DroidCam.</p>
+      </div>
+    </div>
+    <div class="row">
+      <button class="secondary wprev" data-go="1" type="button">Back</button>
+      <button id="step2Next" class="primary grow" data-go="3" type="button" disabled>Next: scan the tree</button>
+    </div>
+  </div>
+
+  <div class="step" id="step-3" hidden>
+    <div class="card">
+      <h2>3. Scan each side</h2>
+      <div id="viewPick" class="seg"></div>
+      <div class="viewhelp">
+        <svg id="walkSvg" viewBox="0 0 200 200" aria-label="Top-down walking order">
+          <defs><marker id="arr" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#9bb"/></marker></defs>
+          <circle cx="100" cy="100" r="62" fill="none" stroke="#2d4a3d" stroke-dasharray="4 4"/>
+          <path d="M118 166 A 68 68 0 0 0 166 118" fill="none" stroke="#9bb" stroke-width="2" marker-end="url(#arr)"/>
+          <path d="M166 82 A 68 68 0 0 0 118 34" fill="none" stroke="#9bb" stroke-width="2" marker-end="url(#arr)"/>
+          <path d="M82 34 A 68 68 0 0 0 34 82" fill="none" stroke="#9bb" stroke-width="2" marker-end="url(#arr)"/>
+          <circle cx="100" cy="100" r="9" fill="#2e7d32"/><text x="100" y="124" class="svgt" text-anchor="middle">tree</text>
+          <g id="pos-front"><circle cx="100" cy="170" r="14"/><text x="100" y="175" text-anchor="middle">1</text></g>
+          <g id="pos-right"><circle cx="170" cy="100" r="14"/><text x="170" y="105" text-anchor="middle">2</text></g>
+          <g id="pos-back"><circle cx="100" cy="30" r="14"/><text x="100" y="35" text-anchor="middle">3</text></g>
+          <g id="pos-left"><circle cx="30" cy="100" r="14"/><text x="30" y="105" text-anchor="middle">4</text></g>
+        </svg>
+        <p id="viewHint" class="hint"></p>
+      </div>
+    </div>
+    <div class="card">
+      <div id="phoneBox">
+        <div class="vidwrap" id="vidwrap">
+          <video id="camVideo" playsinline muted autoplay></video>
+          <canvas id="camOverlay"></canvas>
+          <div id="camMsg" class="vidmsg">Camera is off</div>
+        </div>
+      </div>
+      <div id="droidView" hidden>
+        <div class="vidwrap"><img id="stream" alt="camera"></div>
+      </div>
+      <div class="progslot">
+        <div class="bar"><div id="progBar"></div></div>
+        <div id="progText" class="muted">Ready</div>
+      </div>
+      <div class="row big">
+        <button id="btnCam" class="secondary" type="button">Start camera</button>
+        <button id="btnPreview" class="secondary" type="button" hidden>Preview</button>
+        <button id="btnScan" class="primary" type="button">Scan</button>
+        <button id="btnStop" class="danger" type="button" disabled>Stop</button>
+      </div>
+      <div id="scanResult" class="result slot"></div>
+    </div>
+    <details class="card tight">
+      <summary>Ask Claude to check my captures</summary>
+      <div id="checkList"></div>
+    </details>
+    <div class="row">
+      <button class="secondary wprev" data-go="2" type="button">Back</button>
+      <button id="step3Next" class="primary grow" data-go="4" type="button" disabled>Next: build 3D</button>
+    </div>
+  </div>
+
+  <div class="step" id="step-4" hidden>
+    <div class="card">
+      <h2>4. Build the 3D tree</h2>
+      <div class="grid2">
+        <label>Threshold<input id="solveThr" type="number" min="1" max="255" inputmode="numeric"></label>
+        <label class="check"><input id="solveMirror" type="checkbox"> Mirror image</label>
+      </div>
+      <button id="btnSolve" class="primary full" type="button">Build 3D</button>
+      <div id="solveStats"></div>
+    </div>
+    <div class="card" id="refCard" hidden>
+      <h2>Fix bulb heights</h2>
+      <p class="muted">Put the camera at any tape mark with the whole tree in view, dark room. Lights each bulb once (about 3&ndash;4 min) and corrects bulbs whose height is off. Uses the server camera (DroidCam or USB).</p>
+      <div id="refWrap" hidden>
+        <div class="vidwrap short"><img id="refImg" alt="refine preview"></div>
+        <div class="bar"><div id="refBar"></div></div>
+      </div>
+      <p id="refText" class="muted slot"></p>
+      <div class="row">
+        <button id="btnRefine" class="primary grow" type="button">Fix bulb heights</button>
+        <button id="btnRefStop" class="danger" type="button" hidden>Stop</button>
+      </div>
+    </div>
+    <div class="row">
+      <button class="secondary wprev" data-go="3" type="button">Back</button>
+      <button id="step4Next" class="primary grow" data-go="5" type="button" disabled>Finish</button>
+    </div>
+  </div>
+
+  <div class="step" id="step-5" hidden>
+    <div class="card">
+      <h2>5. Your tree is mapped</h2>
+      <div class="treebox mini"><canvas id="doneTree" aria-label="Mapped tree"></canvas></div>
+      <p id="doneText" class="muted"></p>
+      <button id="goPlay" class="primary full" type="button">Go to Play</button>
+      <button id="remap" class="secondary full" type="button">Map again</button>
+    </div>
+  </div>
+</section>
+
+<!-- ============================ SETTINGS ============================ -->
+<section id="tab-settings" class="tab">
+  <div class="card">
+    <h2>Light nodes</h2>
+    <div id="nodeList"></div>
+    <div class="row">
+      <button id="addNode" class="secondary grow" type="button">+ Add node</button>
+      <button id="scanWled" class="secondary grow" type="button">Scan for WLED</button>
+      <button id="testNodes" class="secondary grow" type="button">Test nodes</button>
+    </div>
+    <div id="scanResults"></div>
+    <div id="nodeResults"></div>
+  </div>
+
+  <div class="card">
+    <h2>Location</h2>
+    <p class="muted">Used for sunrise and sunset schedules.</p>
+    <div class="grid2">
+      <label>Latitude<input id="locLat" type="number" step="0.0001" inputmode="decimal"></label>
+      <label>Longitude<input id="locLon" type="number" step="0.0001" inputmode="decimal"></label>
+      <label style="grid-column:1/3">Time zone<input id="locTz" type="text" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+    </div>
+    <label>Turn-on default<select id="defPreset"></select></label>
+  </div>
+
+  <div class="card">
+    <h2>Home Assistant</h2>
+    <label class="check"><input id="mqttOn" type="checkbox"> Publish the tree as an MQTT light</label>
+    <p id="mqttStatus" class="muted">MQTT: --</p>
+    <button id="handback2" class="secondary full" type="button">Hand back to WLED</button>
+    <p class="muted">Stops the effects and leaves the lights on so the WLED or Lumary app can control them.</p>
+  </div>
+
+  <div class="card">
+    <h2>Claude (scene prompts)</h2>
+    <label>Anthropic API key<input id="llmKey" type="password" placeholder="sk-ant-..." autocomplete="new-password" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+    <label>Model<input id="llmModel" type="text" placeholder="claude-sonnet-5-5" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+    <div class="row">
+      <button id="llmSave" class="primary grow" type="button">Save</button>
+      <button id="llmRemove" class="secondary grow" type="button">Remove key</button>
+    </div>
+    <p id="llmStatus" class="muted">Checking...</p>
+    <p class="muted">The key is stored only on this computer and is never sent back to the browser.</p>
+  </div>
+
+  <button id="saveCfg" class="primary full" type="button">Save settings</button>
+
+  <details id="advanced" class="card adv">
+    <summary>Advanced</summary>
+    <div class="grid2">
+      <label>Settle (ms)<input id="cfgSettle" type="number" min="10" max="5000" inputmode="numeric"></label>
+      <label>Threshold<input id="cfgThr" type="number" min="1" max="255" inputmode="numeric"></label>
+      <label>UDP port<input id="cfgPort" type="number" min="1" max="65535" inputmode="numeric"></label>
+      <label>Scan mode<select id="cfgMode">
+        <option value="gray">Fast (patterns)</option>
+        <option value="parallel">3 at a time</option>
+        <option value="sequential">One at a time</option></select></label>
+      <label>Rotate camera<select id="cfgRot">
+        <option value="0">None</option><option value="90">90&deg; clockwise</option>
+        <option value="180">180&deg;</option><option value="270">90&deg; counter-clockwise</option></select></label>
+      <label>DroidCam URL<input id="cfgCam" type="text" placeholder="0 or http://PHONE-IP:4747/video" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+    </div>
+    <p class="muted">Raise settle to 200+ if detections lag one LED behind.</p>
+    <label class="slider"><span class="lbl">Gamma <output id="o-gamma">--</output></span>
+      <input id="s-gamma" type="range" min="1" max="2.8" step="0.05"></label>
+    <label class="colorrow">Color (for solid color effects)
+      <input id="p-color" type="color" value="#ff9329"></label>
+
+    <h3>Flash an LED</h3>
+    <div class="grid3">
+      <label>Node<select id="flashNode"></select></label>
+      <label>Index<input id="flashIdx" type="number" min="0" value="0" inputmode="numeric"></label>
+      <button id="btnFlash" class="secondary" type="button">Flash 3 s</button>
+    </div>
+
+    <h3>Raw effects</h3>
+    <div id="effectGrid" class="effgrid"></div>
+    <button id="btnEffStop" class="danger full" type="button">Stop effect</button>
+
+    <h3>Scene JSON</h3>
+    <textarea id="sceneJson" rows="10" spellcheck="false" autocapitalize="off" autocorrect="off"></textarea>
+    <button id="sceneApply" class="secondary full" type="button">Apply JSON</button>
+    <button id="saveCfg2" class="primary full" type="button">Save settings</button>
+  </details>
+</section>
+</main>
+
+<nav id="tabs" aria-label="Sections">
+  <button data-tab="play" class="active" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l5 7h-3l4 6h-4l3 4H7l3-4H6l4-6H7z" fill="currentColor"/></svg>Play</button>
+  <button data-tab="schedule" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="13" r="8" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 8v5l3 2M9 2h6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round"/></svg>Schedule</button>
+  <button data-tab="map" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21s-6-6.2-6-11a6 6 0 0 1 12 0c0 4.800-6 11-6 11z" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="12" cy="10" r="2.200" fill="currentColor"/></svg>Map</button>
+  <button data-tab="settings" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h2M10 17h10" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="16" cy="7" r="2.500" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="8" cy="17" r="2.500" fill="none" stroke="currentColor" stroke-width="2"/></svg>Settings</button>
+</nav>
+
+<div id="sheetBg" class="sheetbg" hidden></div>
+<div id="sheet" class="sheet" role="dialog" aria-modal="true" hidden></div>
+
+<script src="static/dev_mock.js"></script>
+<script src="static/tree3d.js"></script>
+<script src="static/mapcam.js"></script>
+<script src="static/app.js"></script>
+</body>
+</html>
