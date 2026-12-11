@@ -17,6 +17,7 @@ import time
 
 import numpy as np
 
+import effects3d as _fx3d
 import scene as _scene
 import wled
 
@@ -114,11 +115,18 @@ def solid_color(t, x, y, z, r, theta, color=(1.0, 1.0, 1.0)):
     return np.tile(np.asarray(color, float), (len(x), 1))
 
 
+def pulse_color(t, x, y, z, r, theta, color=(1.0, 1.0, 1.0)):
+    """One color breathing in and out (used for Home Assistant reaction alerts)."""
+    k = 0.55 + 0.45 * np.sin(2 * np.pi * t * 1.2)
+    return np.tile(np.asarray(color, float) * k, (len(x), 1))
+
+
 # Registry: name -> f(t, x, y, z, r, theta) -> (N,3) floats 0..1
 EFFECTS = {"sweep": sweep, "spiral": spiral, "rainbow_height": rainbow_height,
            "twinkle": twinkle, "rotate_plane": rotate_plane, "test_axes": test_axes,
-           "solid_warm": solid_warm, "solid_color": solid_color}
-COLOR_EFFECTS = {"solid_color"}  # effects that take a color= keyword
+           "solid_warm": solid_warm, "solid_color": solid_color,
+           "pulse_color": pulse_color}
+COLOR_EFFECTS = {"solid_color", "pulse_color"}  # effects that take a color= keyword
 CYCLE_LIST = ["sweep", "spiral", "rainbow_height", "twinkle", "rotate_plane"]
 
 
@@ -135,6 +143,7 @@ def cycle(t, x, y, z, r, theta, slot=20.0, fade=2.0):
 
 
 EFFECTS["cycle"] = cycle
+EFFECTS.update(_fx3d.EFFECTS3D)      # fireworks, shooting_stars, ornaments, countdown, snow_globe, paint
 # "scene" renders whatever recipe is currently loaded in scene.ACTIVE (set live from the GUI)
 EFFECTS["scene"] = _scene.ACTIVE.effect
 
@@ -149,12 +158,19 @@ def list_effects():
     return out
 
 
-def render(name, t, c, color=None):
-    """Evaluate effect `name` at time t over coords dict `c`; color is RGB 0..255."""
+# Extra per-effect params the 3D effects understand (snow globe gravity, paint fade, countdown...).
+EXTRA_PARAM_KEYS = ("gx", "gy", "gz", "fade_s", "target_epoch", "tz", "seed")
+
+
+def render(name, t, c, color=None, extra=None):
+    """Evaluate effect `name` at time t over coords dict `c`; color is RGB 0..255.
+    `extra` (dict) is passed through to the 3D effects only (keys in EXTRA_PARAM_KEYS)."""
     fn = EFFECTS[name]
     kw = {}
     if name in COLOR_EFFECTS and color is not None:
         kw["color"] = np.asarray(color, float) / 255.0
+    if extra and name in _fx3d.EFFECTS3D:
+        kw.update({k: v for k, v in extra.items() if k in EXTRA_PARAM_KEYS and v is not None})
     return fn(t, c["x"], c["y"], c["z"], c["r"], c["theta"], **kw)
 
 

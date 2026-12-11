@@ -28,18 +28,24 @@ from fastapi import Body, FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
+import blinkmap
 import datadir
 import effects
+import effects3d
+import ha_events
 import ha_mqtt
 import llm
 import map_tree
+import mapfix
 import phone_map
 import presets
 import preview
+import reactions
 import refine
 import scene
 import scheduler
 import solve_3d
+import walkaround
 import wled
 
 BASE = Path(__file__).resolve().parent
@@ -57,16 +63,23 @@ DEFAULT_CONFIG = {
     "mqtt": {"enabled": True},
     "default_preset": "classic-warm-white",
 }
-APP_VERSION = "0.2.0"
+APP_VERSION = "0.3.0"
 BACKUP_TOP_FILES = ("config.json", "tree_coords.csv", "tree_coords_unrefined.csv",
-                    "presets.json", "schedules.json", "scenes.json")
+                    "presets.json", "schedules.json", "scenes.json", "reactions.json")
 BACKUP_CAPTURE_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*\.(csv|json|png)")
 BACKUP_MAX_BYTES = 64 * 1024 * 1024
-BUSY_MODES = ("capturing", "refining", "phonemap")
+BUSY_MODES = ("capturing", "refining", "phonemap", "blinkmap")
 PLACEHOLDER_IPS = {"192.168.1.50", "192.168.1.51"}   # the shipped example nodes
 PHONEMAP_MAX_S = 20 * 60                              # auto-cancel an abandoned phone session
+BLINKMAP_MAX_S = 10 * 60                              # blink scan / walk-around: auto-cancel
+WALK_MAX_SAMPLES = 400
+# per-path request body limits (bytes) for the big blink-scan uploads; other paths are unlimited
+BODY_LIMITS = {"/api/blinkmap/finish": 2 * 1024 * 1024, "/api/walk/sample": 2 * 1024 * 1024}
 WLED_TIMEOUT_S = 1.5
-DEFAULT_PARAMS = {"brightness": 0.6, "speed": 1.0, "gamma": 2.2, "color": [255, 147, 41]}
+DEFAULT_PARAMS = {"brightness": 0.6, "speed": 1.0, "gamma": 2.2, "color": [255, 147, 41],
+                  # extra params for the 3D effects (effects.EXTRA_PARAM_KEYS)
+                  "gx": 0.0, "gy": 0.0, "gz": -1.0, "fade_s": 0.0, "target_epoch": None,
+                  "tz": None, "seed": 7}
 
 
 class ApiError(Exception):
@@ -187,6 +200,70 @@ def parse_color(v):
 # --------------------------------------------------------------------------
 # Controller: the state machine + worker threads
 # --------------------------------------------------------------------------
+class ReactionAdapter:
+    """Implements the ReactionRunner `api` (see reactions.py) on the Controller."""
+
+    def __init__(self, ctl):
+        self.ctl = ctl
+
+    def is_on(self):
+        c = self.ctl
+        return bool(c.power) and c.mode not in BUSY_MODES
+
+    def snapshot(self):
+        c = self.ctl
+        with c.lock:
+            snap = {"power": c.power, "current": dict(c.current) if c.current else None,
+                    "params": json.loads(json.dumps(c.params)), "effect": c.effect, "mode": c.mode}
+        snap["scene"] = scene.ACTIVE.get() if snap["effect"] == "scene" else None
+        return snap
+
+    def play_preset(self, preset_id):
+        self.ctl.play_preset(preset_id)
+
+    def play_effect(self, name, params=None):
+        self.ctl.play_effect(name)
+        if params:
+            self.ctl.set_params(params)
+
+    def flash(self, rgb, seconds=0.0, pulse=False):
+        c = self.ctl
+        c._check_not_busy()
+        c.runner.stop()
+        c._ensure_on()
+        with c.lock:
+            c.params["color"] = parse_color(rgb)
+            c.params["brightness"] = max(c.params["brightness"], 0.5)
+        c.start_effect("pulse_color" if pulse else "solid_color")
+
+    def restore(self, snap):
+        c = self.ctl
+        if not snap:
+            return
+        cur, params = snap["current"], snap["params"]
+        try:
+            if not snap["power"]:
+                c.power_off()
+            elif cur and cur["kind"] == "playlist" and c.store_has_playlist(cur["id"]):
+                c.play_playlist(cur["id"])
+            elif cur and cur["kind"] == "preset" and c.store.has_preset(cur["id"]):
+                c.play_preset(cur["id"])
+            elif snap["effect"] == "scene" and snap.get("scene"):
+                scene.ACTIVE.set(snap["scene"])
+                c.start_effect("scene")
+                c._set_current("scene", None, cur.get("name") if cur else None)
+            elif cur and cur["kind"] == "effect":
+                c.play_effect(cur["id"])
+            elif snap["effect"]:
+                c.start_effect(snap["effect"])
+            else:
+                c.handback()
+        finally:
+            with c.lock:
+                c.params.update(params)
+        c.notify()
+
+
 class Controller:
     def __init__(self, config_path, captures_dir, coords_path):
         self.config_path = Path(config_path)
@@ -239,7 +316,12 @@ class Controller:
         self.mqtt_status = "off"
         self.mqtt_error = None
         self._phonemap = None               # active PhoneMapSession (single slot)
-        self._pm_lock = threading.Lock()
+        self._blink = None                  # active blink/walk session slot {kind, session, view, samples}
+        self._pm_lock = threading.Lock()    # guards both the phonemap and blink slots
+        self.reaction_store = ha_events.ReactionStore(self.config_path.with_name("reactions.json"))
+        self.reaction_runner = reactions.ReactionRunner(ReactionAdapter(self))
+        self.ha_watcher = ha_events.HAEventWatcher(
+            self.reaction_store, self.reaction_runner.trigger, self.reaction_runner.release)
         self._tick_thread = None
         self._bg_started = False
 
@@ -433,6 +515,7 @@ class Controller:
         with contextlib.suppress(Exception):
             if self.ha is not None:
                 self.ha.stop()
+        self.stop_reactions()
         t = self._tick_thread
         if t is not None and t is not threading.current_thread():
             t.join(timeout=3)
@@ -645,6 +728,7 @@ class Controller:
         with self.lock:
             cgen0 = self._coords_gen
         coords = effects.load_coords(self.coords_path)
+        tz_default = (cfg.get("location") or {}).get("tz")
 
         def work(stop):
             nonlocal coords
@@ -681,7 +765,10 @@ class Controller:
                         vt, gen_seen = 0.0, gen
                     vt += (start - last) * p["speed"]   # integrate: speed changes don't jump
                     last = start
-                    rgb = effects.render(name_now, vt, coords, p["color"])
+                    ex = {k: p.get(k) for k in effects.EXTRA_PARAM_KEYS}
+                    if ex.get("tz") is None:
+                        ex["tz"] = tz_default
+                    rgb = effects.render(name_now, vt, coords, p["color"], extra=ex)
                     frame8 = effects.to_uint8(rgb, p["gamma"], p["brightness"], bool(cfg.get("rgbw", False)))
                     try:
                         self.tap.push(frame8)
@@ -718,9 +805,31 @@ class Controller:
                 p["gamma"] = _num(raw["gamma"], "gamma", 1.0, 2.8)
             if raw.get("color") is not None:
                 p["color"] = parse_color(raw["color"])
+            for k in effects.EXTRA_PARAM_KEYS:
+                if k in raw:
+                    p[k] = self._clean_extra(k, raw[k])
             out = dict(p)
         self.notify()
         return out
+
+    @staticmethod
+    def _clean_extra(k, v):
+        """Validate one extra 3D-effect param (see effects.EXTRA_PARAM_KEYS). None resets it."""
+        if v is None or v == "":
+            return DEFAULT_PARAMS[k]
+        if k in ("gx", "gy", "gz"):
+            return _num(v, k, -50.0, 50.0)
+        if k == "fade_s":
+            return _num(v, k, 0.0, 3600.0)
+        if k == "seed":
+            return _num(v, k, 0, 2 ** 31 - 1, int)
+        if k == "target_epoch":
+            return _num(v, k, 0.0, 4.0e9)
+        if k == "tz":
+            if not isinstance(v, str) or len(v) > 64:
+                raise ApiError(400, "tz must be an IANA time zone name")
+            return v
+        raise ApiError(400, f"unknown param {k}")
 
     # ---- power / presets / playlists (wave 2) -------------------------------------
     def notify(self):
@@ -764,7 +873,8 @@ class Controller:
                 "tree_coords_unrefined.csv": self.coords_path.with_name("tree_coords_unrefined.csv"),
                 "presets.json": base / "presets.json",
                 "schedules.json": base / "schedules.json",
-                "scenes.json": self.scenes_path}
+                "scenes.json": self.scenes_path,
+                "reactions.json": base / "reactions.json"}
 
     def make_backup(self):
         import base64
@@ -803,7 +913,7 @@ class Controller:
             raise ApiError(400, "Not a Tree backup file (expected version 1).")
         self._check_not_busy()
         with self._pm_lock:
-            if self._phonemap is not None:
+            if self._phonemap is not None or self._blink is not None:
                 raise ApiError(409, "A phone mapping session is running - cancel it first.")
         targets = self._backup_paths()
         plan, total = [], 0
@@ -864,6 +974,8 @@ class Controller:
         self.store.reload()
         self.sched_store.reload()
         with contextlib.suppress(Exception):
+            self.reaction_store._load()
+        with contextlib.suppress(Exception):
             self.scheduler.location = self.get_location()
         with self.lock:
             self._coords_gen += 1
@@ -911,6 +1023,8 @@ class Controller:
                 p["color"] = parse_color(pp["color"])
             if pp.get("speed") is not None:
                 p["speed"] = float(min(max(float(pp["speed"]), 0.1), 3.0))
+            for k in effects.EXTRA_PARAM_KEYS:      # 3D-effect params: preset value or default
+                p[k] = self._clean_extra(k, pp.get(k))
         self.start_effect(name)
 
     def _playlist_apply(self, preset):
@@ -1267,18 +1381,20 @@ class Controller:
             threading.Thread(target=self.start_mqtt, name="mqtt-start", daemon=True).start()
 
     # ---- phone-camera mapping -----------------------------------------------------
-    def phonemap_start(self, view):
+    def phonemap_start(self, view, only=None):
         if view not in VIEWS:
             raise ApiError(400, f"view must be one of {VIEWS}")
         cfg = self.get_config()
         self._need_nodes(cfg)
         with self._pm_lock:
-            if self._phonemap is not None:
+            if self._phonemap is not None or self._blink is not None:
                 raise ApiError(409, "A phone mapping session is already running.")
             self._check_not_busy()
             session = phone_map.PhoneMapSession(
                 cfg["nodes"], lambda: self.lighter_factory(cfg["nodes"], cfg["udp_port"]),
-                settle_ms=cfg["settle_ms"], parallel=int(cfg.get("parallel", 3)))
+                settle_ms=cfg["settle_ms"], parallel=int(cfg.get("parallel", 3)), only=only)
+            if only is not None and len(session.steps) <= 2:
+                raise ApiError(400, "None of the requested bulbs exist.")
 
             def work(stop):
                 try:
@@ -1296,6 +1412,9 @@ class Controller:
         except Exception as e:
             self.stop()
             raise ApiError(500, f"Could not start phone mapping: {e}")
+        if only is not None:
+            info["touchup"] = True
+            info["only_count"] = len(session.steps) - 2
         return info
 
     def _pm_session(self, session_id):
@@ -1347,6 +1466,264 @@ class Controller:
         self.stop()
         return {"ok": True}
 
+    # ---- paint (3D brush painting on the live tree) -------------------------------
+    def _paint_canvas(self):
+        if not self.coords_path.exists():
+            raise ApiError(400, "No tree_coords.csv yet - run Solve first.")
+        cv = effects3d.PAINT
+        if cv.n == 0:                      # bind now so strokes work before the first frame
+            c = effects.load_coords(self.coords_path)
+            cv.bind(c["x"], c["y"], c["z"])
+        return cv
+
+    @staticmethod
+    def _paint_radius(v):
+        return _num(v if v is not None else 0.08, "radius", 0.005, 2.0)
+
+    def paint_brush(self, body):
+        c = body.get("center")
+        if not isinstance(c, (list, tuple)) or len(c) != 3:
+            raise ApiError(400, "center must be [x, y, z]")
+        center = [_num(v, "center", -10.0, 10.0) for v in c]
+        n = self._paint_canvas().brush(center, self._paint_radius(body.get("radius")),
+                                       parse_color(body.get("color", [255, 255, 255])))
+        return {"touched": int(n)}
+
+    def paint_brush_led(self, body):
+        idx = _num(body.get("index"), "index", 0, 1_000_000, int)
+        n = self._paint_canvas().brush_led(idx, self._paint_radius(body.get("radius")),
+                                           parse_color(body.get("color", [255, 255, 255])))
+        return {"touched": int(n)}
+
+    def paint_fill(self, body):
+        self._paint_canvas().fill(parse_color(body.get("color", [255, 255, 255])))
+        return {"ok": True}
+
+    def paint_clear(self):
+        self._paint_canvas().clear()
+        return {"ok": True}
+
+    def paint_start(self):
+        self._paint_canvas()
+        self.play_effect("paint")
+        return self.state()
+
+    # ---- blink-code mapping + walk-around scan -------------------------------------
+    def _blink_open(self, kind, view, player_kw):
+        cfg = self.get_config()
+        self._need_nodes(cfg)
+        with self._pm_lock:
+            if self._phonemap is not None or self._blink is not None:
+                raise ApiError(409, "A mapping session is already running.")
+            self._check_not_busy()
+            session = blinkmap.BlinkSession(
+                cfg["nodes"], lambda: self.lighter_factory(cfg["nodes"], cfg["udp_port"]), **player_kw)
+            slot = {"kind": kind, "session": session, "view": view, "samples": []}
+
+            def work(stop):
+                try:
+                    stop.wait(BLINKMAP_MAX_S)
+                finally:
+                    session.cancel()
+                    with self._pm_lock:
+                        if self._blink is slot:
+                            self._blink = None
+
+            self._launch("blinkmap", work, label=f"Blink {kind} {view or ''}".strip())
+            self._blink = slot
+        try:
+            sched = session.start(view)
+        except Exception as e:
+            self.stop()
+            raise ApiError(500, f"Could not start blink mapping: {e}")
+        return slot, dict(sched)
+
+    def _blink_slot(self, kind):
+        with self._pm_lock:
+            slot = self._blink
+        if slot is None or slot["kind"] != kind:
+            raise ApiError(404, "No such mapping session (it may have timed out).")
+        return slot
+
+    def blinkmap_start(self, view):
+        if view not in VIEWS:
+            raise ApiError(400, f"view must be one of {VIEWS}")
+        cfg = self.get_config()
+        kw = {"symbol_ms": float(cfg.get("blink_symbol_ms", 100)), "repeats": int(cfg.get("blink_repeats", 3))}
+        _, sched = self._blink_open("blink", view, kw)
+        sched["view"] = view
+        return sched
+
+    def blinkmap_finish(self, body):
+        slot = self._blink_slot("blink")
+        view = body.get("view") or slot["view"]
+        if view not in VIEWS:
+            raise ApiError(400, f"view must be one of {VIEWS}")
+        if not isinstance(body.get("tracks"), list):
+            raise ApiError(400, "tracks must be a list")
+        payload = dict(body, view=view)
+        try:
+            res = slot["session"].finish(payload, self.captures_dir)
+        except (KeyError, TypeError, ValueError) as e:
+            raise ApiError(400, f"bad tracks: {e}")
+        self.stop()
+        return res
+
+    def blinkmap_cancel(self):
+        with self._pm_lock:
+            slot = self._blink
+        if slot is not None:
+            slot["session"].cancel()
+        self.stop()
+        return {"ok": True}
+
+    def walk_start(self):
+        cfg = self.get_config()
+        kw = {"symbol_ms": float(cfg.get("blink_symbol_ms", 100)), "repeats": 1, "loop": True}
+        slot, sched = self._blink_open("walk", None, kw)
+        sched["walk"] = True
+        return sched
+
+    def walk_sample(self, body):
+        slot = self._blink_slot("walk")
+        try:
+            heading = float(body.get("heading_deg"))
+        except (TypeError, ValueError):
+            raise ApiError(400, "heading_deg must be a number")
+        fw, fh = body.get("frame_w"), body.get("frame_h")
+        info = {}
+        if isinstance(body.get("tracks"), list):
+            offset = _num(body.get("clock_offset_ms", 0.0), "clock_offset_ms", -1e12, 1e12)
+            sch = blinkmap.window_schedule(slot["session"].player.schedule, body["tracks"], offset)
+            if sch is None:
+                ps = slot["session"].player.schedule
+                period = ps["symbol_ms"] * ps["symbols_per_repeat"]
+                raise ApiError(400, f"window too short - it must span one full code repeat "
+                                    f"({period / 1000:.1f} s)")
+            dec = blinkmap.decode_tracks(body["tracks"], sch, offset, fw, fh, info=info)
+            rows = [{"node": r["node"], "index": r["index"], "x": r["x"], "y": r["y"], "peak": r["peak"]}
+                    for r in dec]
+        elif isinstance(body.get("rows"), list):
+            rows = []
+            for r in body["rows"]:
+                try:
+                    rows.append({"node": str(r["node"]), "index": int(r["index"]), "x": float(r["x"]),
+                                 "y": float(r["y"]), "peak": float(r.get("peak", 255.0))})
+                except (KeyError, TypeError, ValueError):
+                    raise ApiError(400, "rows need node, index, x, y")
+        else:
+            raise ApiError(400, "send tracks or rows")
+        with self._pm_lock:
+            if len(slot["samples"]) >= WALK_MAX_SAMPLES:
+                raise ApiError(409, "Too many walk samples - finish the scan.")
+            slot["samples"].append({"heading_deg": heading % 360.0, "rows": rows,
+                                    "frame_w": fw, "frame_h": fh})
+            n = len(slot["samples"])
+            bins = sorted({int((s["heading_deg"] % 360.0) // 15) for s in slot["samples"] if len(s["rows"]) >= 10})
+        return {"samples": n, "decoded": len(rows), "total": slot["session"].player.n,
+                "covered_bins_15deg": bins, "info": info}
+
+    def walk_finish(self):
+        slot = self._blink_slot("walk")
+        samples = list(slot["samples"])
+        slot["session"].cancel()
+        self.stop()
+        dist = self.get_config().get("camera_distance")
+        try:
+            res = walkaround.solve_walk(samples, verbose=False,
+                                        camera_distance=float(dist) if dist else None)
+        except ValueError as e:
+            raise ApiError(400, str(e))
+        backup = None
+        if self.coords_path.exists():
+            backup = self.coords_path.with_name("tree_coords_prewalk.csv")
+            shutil.copyfile(self.coords_path, backup)
+        solve_3d.write_csv(res, self.coords_path)
+        with contextlib.suppress(OSError):
+            solve_3d.write_preview(res, self.coords_path.with_name("preview.html"))
+        with contextlib.suppress(OSError):
+            shutil.copyfile(self.coords_path, self.coords_path.with_name("tree_coords_unrefined.csv"))
+        with contextlib.suppress(OSError):
+            self.coords_path.with_name("tree_coords_precleanup.csv").unlink()
+        with self.lock:
+            self.solved = res
+            self._coords_gen += 1
+        angles = res.get("angles_deg")
+        return {"count": int(len(res["x"])), "nodes": solve_3d.node_stats(res),
+                "samples": len(samples), "views_used": int(len(res.get("used_views", []))
+                                                          if res.get("used_views") is not None else 0),
+                "angles_deg": [round(float(a), 1) for a in angles] if angles is not None else [],
+                "sigma": round(float(res.get("sigma", 0.0)), 4),
+                "backup": backup.name if backup else None}
+
+    def walk_cancel(self):
+        return self.blinkmap_cancel()
+
+    # ---- touch-up + strand cleanup -----------------------------------------------
+    def _cleanup_inputs(self):
+        if not self.coords_path.exists():
+            raise ApiError(404, "No coordinates yet - run Solve.")
+        coords = solve_3d.read_coords_csv(self.coords_path)
+        new, report = mapfix.strand_cleanup(coords)
+        return coords, new, report
+
+    def touchup_suggest(self):
+        _, new, report = self._cleanup_inputs()
+        leds = mapfix.suspect_leds(new, report)
+        return {"count": len(leds), "leds": [{"node": n, "index": i} for n, i in leds],
+                "fixable": len(report["fixed"]), "total": int(len(new["x"]))}
+
+    def touchup_start(self, view, only=None):
+        if only is None:
+            only = [(n, i) for n, i in mapfix.suspect_leds(*self._cleanup_inputs()[1:])]
+        items = []
+        for it in only:
+            if isinstance(it, dict):
+                it = (it.get("node"), it.get("index"))
+            items.append(it)
+        if not items:
+            raise ApiError(400, "No problem bulbs to rescan.")
+        try:
+            return self.phonemap_start(view, only=items)
+        except (TypeError, ValueError) as e:
+            raise ApiError(400, f"bad 'only' list: {e}")
+
+    def cleanup_apply(self):
+        coords, new, report = self._cleanup_inputs()
+        bak = self.coords_path.with_name("tree_coords_precleanup.csv")
+        with contextlib.suppress(OSError):
+            bak.unlink()                          # undo reverts exactly this apply
+        changed = mapfix.apply_to_csv(self.coords_path, new)
+        self._bump_coords()
+        return {"changed": int(changed), "fixed": len(report["fixed"]),
+                "suspect": len(report["suspect"]), "can_undo": bak.exists()}
+
+    def cleanup_undo(self):
+        if not mapfix.undo_csv(self.coords_path):
+            raise ApiError(404, "Nothing to undo.")
+        self.coords_path.with_name("tree_coords_precleanup.csv").unlink(missing_ok=True)
+        self._bump_coords()
+        return {"restored": True, "can_undo": False}
+
+    # ---- Home Assistant reactions --------------------------------------------------
+    def start_reactions(self):
+        self.reaction_runner.start()
+        return self.ha_watcher.start()          # False (quietly) without SUPERVISOR_TOKEN
+
+    def stop_reactions(self):
+        with contextlib.suppress(Exception):
+            self.ha_watcher.stop()
+        with contextlib.suppress(Exception):
+            self.reaction_runner.stop()
+
+    def reactions_status(self):
+        return {"watcher": self.ha_watcher.status(), "runner": self.reaction_runner.status(),
+                "count": len(self.reaction_store.list())}
+
+    def reaction_test(self, rid):
+        r = self.reaction_store.get(rid)
+        return {"ok": True, "queued": bool(self.reaction_runner.test_fire(r))}
+
     # ---- flash ---------------------------------------------------------------
     def flash(self, node, index):
         cfg = self.get_config()
@@ -1374,11 +1751,21 @@ class Controller:
         self._launch("flash", work, label=f"Flash {node} #{index}")
 
     # ---- solve / coords ------------------------------------------------------------
-    def solve(self, threshold, mirror):
+    def solve(self, threshold, mirror, solver=None):
         threshold = _num(threshold, "threshold", 1, 255)
+        if solver not in (None, "", "default", "classic", "views"):
+            raise ApiError(400, "solver must be 'classic' or 'views'")
+        dist = float(self.get_config().get("camera_distance", 1.0))
         try:
-            res = solve_3d.solve(self.captures_dir, threshold, bool(mirror), verbose=False,
-                                 camera_distance=float(self.get_config().get("camera_distance", 1.0)))
+            if solver == "views":       # joint N-view solver with fixed 90 degree angles
+                views = solve_3d.views_from_captures(self.captures_dir)
+                if not views:
+                    raise FileNotFoundError("no captures")
+                res = solve_3d.solve_views(views, threshold, bool(mirror), verbose=False,
+                                           camera_distance=dist, fix_angles=True)
+            else:
+                res = solve_3d.solve(self.captures_dir, threshold, bool(mirror), verbose=False,
+                                     camera_distance=dist)
         except FileNotFoundError:
             raise ApiError(400, "No captures yet - capture at least one view first.")
         solve_3d.write_csv(res, self.coords_path)
@@ -1386,11 +1773,13 @@ class Controller:
             solve_3d.write_preview(res, self.coords_path.with_name("preview.html"))
         with contextlib.suppress(OSError):    # pristine copy of this solve (before any refine)
             shutil.copyfile(self.coords_path, self.coords_path.with_name("tree_coords_unrefined.csv"))
+        with contextlib.suppress(OSError):    # a cleanup backup of the previous coords is stale now
+            self.coords_path.with_name("tree_coords_precleanup.csv").unlink()
         with self.lock:
             self.solved = res
             self._coords_gen += 1
         refined = self._reapply_refine()
-        return {"count": int(len(res["x"])), "nodes": solve_3d.node_stats(res),
+        return {"solver": solver or "classic", "count": int(len(res["x"])), "nodes": solve_3d.node_stats(res),
                 "views_used": [v for v in VIEWS if (self.captures_dir / f"{v}.csv").exists()],
                 "refined": refined}
 
@@ -1677,6 +2066,7 @@ def create_app(config_path=None, captures_dir=None, coords_path=None, background
     async def lifespan(_app):
         if background:                 # scheduler, playlist tick, MQTT (not run by plain TestClient)
             ctl.start_background()
+            ctl.start_reactions()
         yield
         ctl.shutdown()
 
@@ -1694,6 +2084,27 @@ def create_app(config_path=None, captures_dir=None, coords_path=None, background
     @app.exception_handler(presets.NotFound)
     async def not_found(_req, exc):
         return JSONResponse({"detail": str(exc.args[0] if exc.args else exc)}, status_code=404)
+
+    @app.exception_handler(ha_events.ReactionError)
+    async def reaction_error(_req, exc):
+        return JSONResponse({"detail": str(exc)}, status_code=400)
+
+    @app.exception_handler(ha_events.NotFound)
+    async def reaction_not_found(_req, exc):
+        return JSONResponse({"detail": f"no reaction {exc.args[0] if exc.args else ''}"}, status_code=404)
+
+    @app.middleware("http")
+    async def body_limit(request, call_next):
+        lim = BODY_LIMITS.get(request.url.path)
+        if lim is not None:
+            try:
+                n = int(request.headers.get("content-length") or 0)
+            except ValueError:
+                n = 0
+            if n > lim:
+                return JSONResponse({"detail": f"Request too large (limit {lim // 1024} KB)."},
+                                    status_code=413)
+        return await call_next(request)
 
     @app.middleware("http")
     async def no_cache(request, call_next):
@@ -1766,7 +2177,7 @@ def create_app(config_path=None, captures_dir=None, coords_path=None, background
     def solve(body: dict | None = Body(None)):
         body = body or {}
         thr = body.get("threshold", ctl.get_config()["threshold"])
-        return ctl.solve(thr, body.get("mirror", False))
+        return ctl.solve(thr, body.get("mirror", False), body.get("solver"))
 
     @app.get("/api/coords")
     def coords():
@@ -1963,6 +2374,115 @@ def create_app(config_path=None, captures_dir=None, coords_path=None, background
     @app.post("/api/phonemap/cancel")
     def phonemap_cancel(body: dict = Body(...)):
         return ctl.phonemap_cancel(body.get("session_id"))
+
+    # ---- paint -------------------------------------------------------------------
+    @app.post("/api/paint/brush")
+    def paint_brush(body: dict = Body(...)):
+        return ctl.paint_brush(body)
+
+    @app.post("/api/paint/brush_led")
+    def paint_brush_led(body: dict = Body(...)):
+        return ctl.paint_brush_led(body)
+
+    @app.post("/api/paint/fill")
+    def paint_fill(body: dict = Body(...)):
+        return ctl.paint_fill(body)
+
+    @app.post("/api/paint/clear")
+    def paint_clear():
+        return ctl.paint_clear()
+
+    @app.post("/api/paint/start")
+    def paint_start():
+        return ctl.paint_start()
+
+    # ---- blink mapping + walk-around ---------------------------------------------
+    @app.get("/api/blinkmap/time")
+    def blinkmap_time():
+        return blinkmap.server_time()
+
+    @app.post("/api/blinkmap/start")
+    def blinkmap_start(body: dict = Body(...)):
+        return ctl.blinkmap_start(body.get("view"))
+
+    @app.post("/api/blinkmap/finish")
+    def blinkmap_finish(body: dict = Body(...)):
+        return ctl.blinkmap_finish(body)
+
+    @app.post("/api/blinkmap/cancel")
+    def blinkmap_cancel():
+        return ctl.blinkmap_cancel()
+
+    @app.post("/api/walk/start")
+    def walk_start():
+        return ctl.walk_start()
+
+    @app.post("/api/walk/sample")
+    def walk_sample(body: dict = Body(...)):
+        return ctl.walk_sample(body)
+
+    @app.post("/api/walk/finish")
+    def walk_finish():
+        return ctl.walk_finish()
+
+    @app.post("/api/walk/cancel")
+    def walk_cancel():
+        return ctl.walk_cancel()
+
+    # ---- touch-up / cleanup ------------------------------------------------------
+    @app.get("/api/map/touchup/suggest")
+    def touchup_suggest():
+        return ctl.touchup_suggest()
+
+    @app.post("/api/map/touchup/start")
+    def touchup_start(body: dict = Body(...)):
+        return ctl.touchup_start(body.get("view"), body.get("only"))
+
+    @app.post("/api/map/cleanup/apply")
+    def cleanup_apply():
+        return ctl.cleanup_apply()
+
+    @app.post("/api/map/cleanup/undo")
+    def cleanup_undo():
+        return ctl.cleanup_undo()
+
+    # ---- Home Assistant reactions ------------------------------------------------
+    @app.get("/api/reactions")
+    def reactions_list():
+        return {"reactions": ctl.reaction_store.list()}
+
+    @app.post("/api/reactions")
+    def reactions_create(body: dict = Body(...)):
+        return ctl.reaction_store.create(body)
+
+    @app.get("/api/reactions/templates")
+    def reactions_templates():
+        return {"templates": ha_events.templates()}
+
+    @app.get("/api/reactions/status")
+    def reactions_status():
+        return ctl.reactions_status()
+
+    @app.get("/api/reactions/entities")
+    def reactions_entities(domain: str = ""):
+        doms = [d.strip() for d in domain.split(",") if d.strip()] or None
+        try:
+            return {"enabled": ctl.ha_watcher.enabled, "entities": ctl.ha_watcher.list_entities(doms)}
+        except Exception as e:
+            raise ApiError(502, f"Could not list Home Assistant entities: {e}")
+
+    @app.put("/api/reactions/{rid}")
+    def reactions_update(rid: str, body: dict = Body(...)):
+        return ctl.reaction_store.update(rid, body)
+
+    @app.delete("/api/reactions/{rid}")
+    def reactions_delete(rid: str):
+        ctl.reaction_store.delete(rid)
+        return {"ok": True}
+
+    @app.post("/api/reactions/{rid}/test")
+    def reactions_test(rid: str):
+        return ctl.reaction_test(rid)
 
     @app.post("/api/capture/check")
     def capture_check(body: dict = Body(...)):

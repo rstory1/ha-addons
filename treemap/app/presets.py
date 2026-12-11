@@ -16,6 +16,7 @@ import time
 import uuid
 
 import effects
+import effects3d
 import scene
 
 KINDS = ("effect", "scene")
@@ -131,7 +132,7 @@ def _builtin_list():
     ]
 
 
-BUILTIN_PRESETS = _builtin_list()
+BUILTIN_PRESETS = _builtin_list() + [dict(p, group="3D") for p in effects3d.PRESETS3D]
 _BUILTIN_IDS = {p["id"] for p in BUILTIN_PRESETS}
 assert len(_BUILTIN_IDS) == len(BUILTIN_PRESETS)
 

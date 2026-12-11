@@ -2,7 +2,10 @@
 /* Tree3D: dependency-free 3D glow view of the mapped tree.
    Tree3D.mount(canvas, {getCoords, getFrame}) ; Tree3D.setPaused(bool) ; Tree3D.destroy()
    getCoords() -> Promise<{points:[{x,y,z,...}]}>   (the /api/coords JSON; a bare array also works)
-   getFrame()  -> Promise<{seq, n, rgb | rgb_b64: base64 of n*3 bytes}> */
+   getFrame()  -> Promise<{seq, n, rgb | rgb_b64: base64 of n*3 bytes}>
+   Paint view helpers: Tree3D.pick(clientX, clientY) -> bulb index (row of the coords list) or -1,
+   Tree3D.setInput(false) turns the built-in drag/pinch off, Tree3D.rotate(dyaw, dpitch) turns the view,
+   Tree3D.hold(true) stops the idle auto-spin. */
 (function () {
   const FRAME_MS = 1000 / 15, RESUME_MS = 4000, SPRITE_PX = 64, MAX_SPRITES = 3000;
   let S = null; // single active instance
@@ -98,12 +101,14 @@
     canvas.style.touchAction = "none";
     const touch = () => { st.lastInput = performance.now(); };
     st.onDown = (e) => {
+      if (st.inputOff) return;
       canvas.setPointerCapture && canvas.setPointerCapture(e.pointerId);
       st.ptrs.set(e.pointerId, [e.clientX, e.clientY]); st.dragging = true; touch();
       if (st.ptrs.size === 2) { st.pinch0 = pdist(); st.zoom0 = st.zoom; }
     };
     const pdist = () => { const v = [...st.ptrs.values()]; return Math.hypot(v[0][0] - v[1][0], v[0][1] - v[1][1]) || 1; };
     st.onMove = (e) => {
+      if (st.inputOff) return;
       const p = st.ptrs.get(e.pointerId); if (!p) return;
       const dx = e.clientX - p[0], dy = e.clientY - p[1];
       p[0] = e.clientX; p[1] = e.clientY; touch();
@@ -111,11 +116,12 @@
       else { st.yaw += dx * 0.008; st.pitch = clamp(st.pitch + dy * 0.006, -0.5, 1.1); }
     };
     st.onUp = (e) => {
+      if (st.inputOff) return;
       st.ptrs.delete(e.pointerId); touch();
       if (st.ptrs.size === 0) st.dragging = false;
       else if (st.ptrs.size === 1) { /* continue as drag */ }
     };
-    st.onWheel = (e) => { e.preventDefault(); touch(); st.zoom = clamp(st.zoom * Math.exp(-e.deltaY * 0.0015), 0.5, 4); };
+    st.onWheel = (e) => { e.preventDefault(); if (st.inputOff) return; touch(); st.zoom = clamp(st.zoom * Math.exp(-e.deltaY * 0.0015), 0.5, 4); };
     canvas.addEventListener("pointerdown", st.onDown);
     canvas.addEventListener("pointermove", st.onMove);
     canvas.addEventListener("pointerup", st.onUp);
@@ -127,7 +133,7 @@
       st.raf = requestAnimationFrame(loop);
       if (!st.visible || document.hidden) return;
       const dt = Math.min(0.1, (now - (st.lastDraw || now)) / 1000); st.lastDraw = now;
-      if (!st.dragging && now - st.lastInput > RESUME_MS) st.yaw += dt * 0.25;
+      if (!st.dragging && !st.hold && now - st.lastInput > RESUME_MS) st.yaw += dt * 0.25;
       draw(st);
     });
     poll();
@@ -213,6 +219,7 @@
       order[m++] = i;
     }
     const ord = Array.prototype.slice.call(order, 0, m).sort((a, b) => sd[b] - sd[a]);
+    st.ord = ord; st.baseSize = Math.max(5, fit * 0.03);
     const col = st.colors, base = Math.max(5, fit * 0.03);
     ctx.globalCompositeOperation = "lighter";
     for (let j = 0; j < m; j++) {
@@ -237,6 +244,29 @@
     ctx.globalAlpha = 1; ctx.globalCompositeOperation = "source-over";
   }
 
+  /* Nearest-to-the-viewer bulb under a screen point (client coords), -1 if none within reach. */
+  function pick(clientX, clientY) {
+    const st = S; if (!st || !st.pts || !st.ord) return -1;
+    const r = st.canvas.getBoundingClientRect(), px = clientX - r.left, py = clientY - r.top;
+    const reach = Math.max(14, (st.baseSize || 8) * 1.6);
+    const { sx, sy, sd } = st;
+    let best = -1, bestScore = Infinity;
+    const ord = st.ord;
+    for (let j = ord.length - 1; j >= 0; j--) {          // nearest bulbs are last
+      const i = ord[j], d = Math.hypot(sx[i] - px, sy[i] - py);
+      if (d > reach) continue;
+      const score = d + sd[i] * reach * 0.9;             // prefer the front side of the tree
+      if (score < bestScore) { bestScore = score; best = i; }
+    }
+    return best;
+  }
+  function setInput(on) { if (S) S.inputOff = !on; }
+  function rotate(dyaw, dpitch) {
+    const st = S; if (!st) return;
+    st.yaw += dyaw || 0; st.pitch = clamp(st.pitch + (dpitch || 0), -0.5, 1.1);
+    st.lastInput = performance.now();
+  }
+  function hold(on) { if (S) S.hold = !!on; }
   function setPaused(p) { if (S) { S.paused = !!p; if (!p) S.seq = -1; } }
 
   function destroy() {
@@ -251,5 +281,5 @@
     S = null;
   }
 
-  window.Tree3D = { mount, setPaused, destroy };
+  window.Tree3D = { mount, setPaused, destroy, pick, setInput, rotate, hold };
 })();

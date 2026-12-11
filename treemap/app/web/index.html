@@ -41,6 +41,14 @@
     <button id="handback" class="small ghost" type="button">Hand back to WLED</button>
   </div>
 
+  <div class="row modes">
+    <button id="paintBtn" class="secondary grow" type="button"><span aria-hidden="true">🎨</span> Paint mode</button>
+  </div>
+  <div id="tiltCard" class="card tilt" hidden>
+    <label class="check"><input id="tiltOn" type="checkbox"> Tilt control</label>
+    <p id="tiltNote" class="muted">Hold the phone flat and tip it to pour the snow around the tree. Shake to stir it up.</p>
+  </div>
+
   <div id="favWrap" hidden>
     <h3>Favorites</h3>
     <div id="favRow" class="hrow"></div>
@@ -105,10 +113,17 @@
 
   <div class="step" id="step-2" hidden>
     <div class="card">
-      <h2>2. Pick a camera</h2>
-      <div class="choice">
-        <button id="chPhone" type="button" data-mode="phone"><b>This phone</b><small>Best quality. Needs the secure (HTTPS / Tailscale) address.</small></button>
-        <button id="chDroid" type="button" data-mode="droidcam"><b>DroidCam</b><small>Uses the camera the server already sees.</small></button>
+      <h2>2. How do you want to scan?</h2>
+      <div class="choice modes3">
+        <button id="chBlink" type="button" data-mode="blink"><b>Blink scan <em>(fastest)</em></b><small>Every light blinks its own number at once. About 10 seconds a side.</small></button>
+        <button id="chWalk" type="button" data-mode="walk"><b>Walk-around</b><small>Walk once around the tree filming it. Uses the compass.</small></button>
+        <button id="chClassic" type="button" data-mode="classic"><b>Classic</b><small>One light colour at a time. Phone or DroidCam. Slowest.</small></button>
+      </div>
+      <div id="classicBox" class="subchoice" hidden>
+        <div class="choice">
+          <button id="chPhone" type="button" data-mode="phone"><b>This phone</b><small>Scans in colour with the phone camera.</small></button>
+          <button id="chDroid" type="button" data-mode="droidcam"><b>DroidCam</b><small>Uses the camera the server already sees.</small></button>
+        </div>
       </div>
       <div id="httpsNote" class="note" hidden>
         <b>The phone camera needs HTTPS.</b>
@@ -131,7 +146,7 @@
   </div>
 
   <div class="step" id="step-3" hidden>
-    <div class="card">
+    <div class="card" id="viewCard">
       <h2>3. Scan each side</h2>
       <div id="viewPick" class="seg"></div>
       <div class="viewhelp">
@@ -149,6 +164,15 @@
         </svg>
         <p id="viewHint" class="hint"></p>
       </div>
+    </div>
+    <div class="card" id="walkCard" hidden>
+      <h2>3. Walk around the tree</h2>
+      <div class="walkwrap">
+        <svg id="walkRing" viewBox="0 0 200 200" aria-label="Headings covered"></svg>
+        <div class="walkmid"><b id="walkCount">0 / 24</b><span class="muted" id="walkSub">headings</span></div>
+      </div>
+      <p id="walkHint" class="hint walkhint">Stand about two tree-heights back with the whole tree in view and the room dark. Tap Start, then walk slowly around the tree, pausing a moment every few steps. Keep the tree in the middle of the picture.</p>
+      <p id="walkMsg" class="muted slot" aria-live="polite"></p>
     </div>
     <div class="card">
       <div id="phoneBox">
@@ -169,6 +193,8 @@
         <button id="btnCam" class="secondary" type="button">Start camera</button>
         <button id="btnPreview" class="secondary" type="button" hidden>Preview</button>
         <button id="btnScan" class="primary" type="button">Scan</button>
+        <button id="btnWalk" class="primary" type="button" hidden>Start walk</button>
+        <button id="btnWalkFinish" class="primary" type="button" hidden disabled>Finish</button>
         <button id="btnStop" class="danger" type="button" disabled>Stop</button>
       </div>
       <div id="scanResult" class="result slot"></div>
@@ -184,7 +210,11 @@
   </div>
 
   <div class="step" id="step-4" hidden>
-    <div class="card">
+    <div class="card" id="walkBuilt" hidden>
+      <h2>4. Your tree is built</h2>
+      <p class="muted">The walk-around already built the 3D tree. Fix any bulbs that look off below, or finish.</p>
+    </div>
+    <div class="card" id="buildCard">
       <h2>4. Build the 3D tree</h2>
       <div class="grid2">
         <label>Threshold<input id="solveThr" type="number" min="1" max="255" inputmode="numeric"></label>
@@ -205,6 +235,24 @@
         <button id="btnRefine" class="primary grow" type="button">Fix bulb heights</button>
         <button id="btnRefStop" class="danger" type="button" hidden>Stop</button>
       </div>
+    </div>
+    <div class="card" id="fixCard" hidden>
+      <h2>Fix problem bulbs</h2>
+      <p id="fixText" class="muted slot">Checking the map...</p>
+      <div id="fixScanBox" hidden>
+        <div class="vidwrap short"><video id="fixVideo" playsinline muted autoplay></video><canvas id="fixOverlay"></canvas></div>
+        <div class="bar"><div id="fixBar"></div></div>
+        <p id="fixProg" class="muted"></p>
+      </div>
+      <div class="row">
+        <button id="btnFixScan" class="secondary grow" type="button" hidden>Re-scan them</button>
+        <button id="btnFixStop" class="danger" type="button" hidden>Stop</button>
+      </div>
+      <div class="row">
+        <button id="btnFixApply" class="primary grow" type="button">Clean up the chain</button>
+        <button id="btnFixUndo" class="secondary" type="button" hidden>Undo</button>
+      </div>
+      <p class="muted">Bulbs sit on one wire a fixed distance apart, so a bulb that jumped away from its neighbours can be pulled back into line.</p>
     </div>
     <div class="row">
       <button class="secondary wprev" data-go="3" type="button">Back</button>
@@ -254,6 +302,14 @@
     <p id="mqttStatus" class="muted">MQTT: --</p>
     <button id="handback2" class="secondary full" type="button">Hand back to WLED</button>
     <p class="muted">Stops the effects and leaves the lights on so the WLED or Lumary app can control them.</p>
+  </div>
+
+  <div class="card" id="rxCard">
+    <h2>Reactions</h2>
+    <p class="muted">Make the tree react to Home Assistant: flash when the doorbell rings, play snow when it snows outside.</p>
+    <p id="rxStatus" class="muted rxstat">Checking...</p>
+    <div id="rxList"></div>
+    <button id="rxAdd" class="secondary full" type="button">+ Add reaction</button>
   </div>
 
   <div class="card">
@@ -323,12 +379,32 @@
   <button data-tab="settings" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h2M10 17h10" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="16" cy="7" r="2.500" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="8" cy="17" r="2.500" fill="none" stroke="currentColor" stroke-width="2"/></svg>Settings</button>
 </nav>
 
+<!-- paint view (full screen) -->
+<div id="paintView" class="paintview" hidden>
+  <div class="ph">
+    <button id="paintClose" class="small" type="button">Done</button>
+    <b>Paint</b>
+    <span class="muted">drag to paint &middot; two fingers to turn</span>
+  </div>
+  <div class="pcanvas"><canvas id="paintTree" aria-label="Paint the tree"></canvas></div>
+  <div class="ptools">
+    <div class="swrow"><div id="paintSwatches" class="swatches" role="radiogroup" aria-label="Colour"></div>
+      <input id="paintColor" type="color" value="#ff2d2d" aria-label="Pick a colour"></div>
+    <label class="slider"><span class="lbl">Brush size <output id="o-brush">--</output></span>
+      <input id="s-brush" type="range" min="0.03" max="0.3" step="0.01" aria-label="Brush size"></label>
+    <div class="row"><button id="paintFill" class="secondary grow" type="button">Fill</button><button id="paintClear" class="secondary grow" type="button">Clear</button></div>
+  </div>
+</div>
+
 <div id="sheetBg" class="sheetbg" hidden></div>
 <div id="sheet" class="sheet" role="dialog" aria-modal="true" hidden></div>
 
 <script src="static/dev_mock.js"></script>
 <script src="static/tree3d.js"></script>
 <script src="static/mapcam.js"></script>
+<script src="static/blinkcam.js"></script>
+<script src="static/walkcam.js"></script>
 <script src="static/app.js"></script>
+<script src="static/wave3.js"></script>
 </body>
 </html>

@@ -31,6 +31,7 @@ from pathlib import Path
 
 import numpy as np
 
+AUTO_DISTANCES = (0.0, 0.8, 1.2, 2.0, 4.0)   # camera_distance candidates for solve_views
 VIEW_ANGLES = {"front": 0, "right": 90, "back": 180, "left": 270}
 OUTLIER_DIST = 0.15      # drop detection if this far from neighbor midpoint...
 NEIGHBOR_AGREE = 0.10    # ...and the two neighbors agree within this
@@ -331,6 +332,278 @@ def outlier_mask(det, h, z, node_names, offset, node_count):
         with np.errstate(invalid="ignore"):
             bad[o + 1:o + c - 1] = ok & (nb_gap < NEIGHBOR_AGREE) & (dist > OUTLIER_DIST)
     return bad
+
+
+# --------------------------------------------------------------------------
+# N-view solver (walk-around scan; also the 4-view case with fixed angles)
+# --------------------------------------------------------------------------
+def views_from_captures(capture_dir):
+    """Build the solve_views() input from captures/<view>.csv (fixed 90 degree angles)."""
+    capture_dir = Path(capture_dir)
+    views = []
+    for name, ang in VIEW_ANGLES.items():
+        p = capture_dir / f"{name}.csv"
+        if not p.exists():
+            continue
+        fs = read_frame_size(p)
+        views.append({"name": name, "angle_deg": float(ang),
+                      "rows": [{"node": n, "index": i, "x": x, "y": y, "peak": pk}
+                               for n, i, x, y, pk in read_capture(p)],
+                      "frame_w": fs[0] if fs else None, "frame_h": fs[1] if fs else None})
+    return views
+
+
+def _toward(X, Y, phi):
+    """Distance of each point toward a camera at ring angle phi (see module doc)."""
+    return X * np.sin(phi) - Y * np.cos(phi)
+
+
+def _kfac(X, Y, phi, D):
+    """Perspective factor k = (D - toward)/D (1 when orthographic)."""
+    if not D:
+        return np.ones_like(X)
+    t = np.clip(np.nan_to_num(_toward(X, Y, phi)), -0.6 * D, 0.6 * D)
+    return (D - t) / D
+
+
+def _fill_and_smooth(X, Y, Z, segs, node_names, smooth, verbose):
+    """Steps D+E of solve(): fill gaps along each string, then robust smoothing."""
+    interp = np.zeros(len(X), bool)
+    for sl, nm in zip(segs, node_names):
+        for arr in (X, Y, Z):
+            seg = arr[sl]
+            bad = np.isnan(seg)
+            interp[sl] |= bad
+            if bad.all():
+                seg[:] = 0.0
+                if verbose:
+                    print(f"  WARNING: node {nm} has no data for one coordinate")
+            elif bad.any():
+                ii = np.arange(len(seg))
+                seg[bad] = np.interp(ii[bad], ii[~bad], seg[~bad])
+    if smooth:
+        for sl in segs:
+            for arr in (X, Y, Z):
+                arr[sl] = _smooth_string(arr[sl])
+    return interp
+
+
+def solve_views(views, threshold=40.0, mirror=False, verbose=True, smooth=True,
+                camera_distance=None, fix_angles=False, iters=30, max_angle_dev=45.0):
+    """Joint N-view solve at arbitrary (approximate) camera angles.
+
+    views: list of {angle_deg (optional, approximate; ring convention of the module
+           docstring, CCW seen from above), rows:[{node,index,x,y[,peak]}],
+           frame_w, frame_h}.  Rows with peak < threshold are ignored (no peak = keep).
+    fix_angles: treat angle_deg as exact (the classic 4-view case: 0/90/180/270).
+    Otherwise angle_deg only seeds the fit (missing angles -> evenly spread in list
+    order) and every view's angle is refined, within +-max_angle_dev of its seed.
+
+    Model, per view v and LED P=(X,Y,Z), with k = (D - toward)/D perspective factor:
+        h_obs = s_v (X cos phi_v + Y sin phi_v + c_v) / k
+        z_obs = ZC_v + s_v (Z + t_v) / k
+    (h_obs, z_obs: pixels normalised by the view's 2-98% LED height; ZC_v = image
+    centre row.)  Alternating weighted least squares (LED 3x3 normal equations / per
+    view Gauss-Newton over phi,s,c,t) with Huber weights and a hard cut for gross
+    outliers.  Gauge: view 0 has phi=0, s=1, t=0; result z is normalised to 0..1 and
+    xy centred, same scale.  Returns the same dict as solve() plus angles_deg
+    (relative to view 0) and view_rms (per-view residual).
+    """
+    from scipy.optimize import least_squares
+
+    if camera_distance is None:
+        # unknown camera distance (tree heights; 0 = orthographic): try a few, keep the
+        # one whose model explains the detections best, then run it to convergence
+        best = min(AUTO_DISTANCES, key=lambda d: solve_views(
+            views, threshold, mirror, False, False, d, fix_angles, 10, max_angle_dev)["sigma"])
+        if verbose:
+            print(f"  camera distance: {best} tree heights")
+        return solve_views(views, threshold, mirror, verbose, smooth, best, fix_angles,
+                           iters, max_angle_dev)
+
+    views = [v for v in views if v.get("rows")]
+    if not views:
+        raise ValueError("No views")
+    node_names, node_count = [], {}
+    for v in views:
+        for r in v["rows"]:
+            if r["node"] not in node_count:
+                node_names.append(r["node"])
+                node_count[r["node"]] = 0
+            node_count[r["node"]] = max(node_count[r["node"]], int(r["index"]) + 1)
+    offset, n_total = {}, 0
+    for nm in node_names:
+        offset[nm] = n_total
+        n_total += node_count[nm]
+    node_arr = np.concatenate([[nm] * node_count[nm] for nm in node_names]).astype(object)
+    index_arr = np.concatenate([np.arange(node_count[nm]) for nm in node_names])
+    segs = [slice(offset[nm], offset[nm] + node_count[nm]) for nm in node_names]
+
+    # ---- per-view normalisation + continuity filter ----------------------------
+    Hs, Zs, Ws, ZCs, seeds, kept = [], [], [], [], [], []
+    for vi, v in enumerate(views):
+        px, py, peak = (np.full(n_total, np.nan) for _ in range(3))
+        for r in v["rows"]:
+            g = offset[r["node"]] + int(r["index"])
+            px[g], py[g] = float(r["x"]), float(r["y"])
+            peak[g] = float(r.get("peak", 255.0))
+        det = np.nan_to_num(peak, nan=0.0) >= threshold
+        det &= ~np.isnan(px) & ~np.isnan(py)
+        if det.sum() < 10:
+            if verbose:
+                print(f"  view {vi}: only {det.sum()} detections - skipped")
+            continue
+        y_top, y_bot = np.percentile(py[det], [2, 98])
+        scale = max(y_bot - y_top, 1.0)
+        fh = v.get("frame_h")
+        cx = np.median(px[det])      # camera is aimed at the tree: perspective centre
+        h = (px - cx) / scale
+        if mirror:
+            h = -h
+        z = (y_bot - py) / scale
+        zc = (y_bot - fh / 2) / scale if fh else 0.5
+        n0 = det.sum()
+        for _ in range(2):
+            det &= ~continuity_mask(det, h, z, segs)
+        h[~det] = np.nan
+        z[~det] = np.nan
+        Hs.append(h); Zs.append(z); Ws.append(np.where(det, np.maximum(peak, 1.0), 0.0))
+        ZCs.append(zc); seeds.append(v.get("angle_deg")); kept.append(vi)
+        if verbose:
+            print(f"  view {vi}: {det.sum()}/{n_total} detections used "
+                  f"({n0 - det.sum()} dropped as continuity outliers)")
+    nv = len(Hs)
+    if nv < 2:
+        raise ValueError("Need at least 2 usable views")
+    if any(a is None for a in seeds):
+        seeds = [360.0 * i / nv for i in range(nv)] if all(a is None for a in seeds) else \
+            [(a if a is not None else 360.0 * i / nv) for i, a in enumerate(seeds)]
+    seed = np.radians(np.array(seeds, float)); seed -= seed[0]
+    phi = seed.copy()
+    s = np.ones(nv); t = np.zeros(nv)
+    c = np.array([np.nanmedian(h) for h in Hs])
+    Hs, Zs = np.array(Hs), np.array(Zs)
+    ZCs = np.array(ZCs)
+    obs = ~np.isnan(Hs)
+    Wbase = np.array(Ws)
+    Wbase = np.where(obs, Wbase / max(np.median(Wbase[obs]), 1e-9), 0.0)
+    Wbase = np.clip(Wbase, 0.2, 2.0) * obs
+    wrob = np.ones_like(Wbase)           # robust weights from the residuals
+    D = camera_distance or 0.0
+    X = np.zeros(n_total); Y = np.zeros(n_total); Z = np.zeros(n_total)
+    prior = None
+
+    def led_step(X, Y, prior):
+        tot = Wbase * wrob
+        k = np.ones((nv, n_total)) if X is None else np.array(
+            [_kfac(X, Y, phi[i], D) for i in range(nv)])
+        A = np.zeros((n_total, 2, 2)); b = np.zeros((n_total, 2))
+        zn = np.zeros(n_total); zd = np.zeros(n_total)
+        for i in range(nv):
+            w = tot[i] / k[i] ** 2
+            a = np.array([s[i] * np.cos(phi[i]), s[i] * np.sin(phi[i])])
+            rhs = np.nan_to_num(Hs[i]) * k[i] - s[i] * c[i]
+            A += w[:, None, None] * a[None, :, None] * a[None, None, :]
+            b += (w * rhs)[:, None] * a[None, :]
+            ws = w * s[i] ** 2
+            zn += ws * ((np.nan_to_num(Zs[i]) - ZCs[i]) * k[i] / s[i] - t[i])
+            zd += ws
+        lam = 0.02 * np.maximum(A[:, 0, 0] + A[:, 1, 1], 1e-9) / 2
+        if prior is not None:
+            A = A + lam[:, None, None] * np.eye(2)[None]
+            b = b + lam[:, None] * prior
+        det = A[:, 0, 0] * A[:, 1, 1] - A[:, 0, 1] ** 2
+        good = (det > 1e-9) & (tot > 0).sum(0).astype(bool) & ((tot > 0).sum(0) >= 2)
+        Xn, Yn, Zn = (np.full(n_total, np.nan) for _ in range(3))
+        sol = np.linalg.solve(A[good], b[good][..., None])[..., 0]
+        Xn[good], Yn[good] = sol[:, 0], sol[:, 1]
+        Zn[good] = zn[good] / zd[good]
+        return Xn, Yn, Zn
+
+    def view_resid(i, p, X, Y, Z, m):
+        ph, ss, cc, tt = p
+        k = _kfac(X[m], Y[m], ph, D)
+        hw = X[m] * np.cos(ph) + Y[m] * np.sin(ph)
+        rh = Hs[i][m] - ss * (hw + cc) / k
+        rz = Zs[i][m] - ZCs[i] - ss * (Z[m] + tt) / k
+        return rh, rz
+
+    for it in range(iters):
+        Xn, Yn, Zn = led_step(None if it == 0 else X, None if it == 0 else Y, prior)
+        if it == 0:
+            Xc, Yc = Xn, Yn
+        ok = ~np.isnan(Xn)
+        if ok.sum() < 10:
+            raise ValueError("Too few LEDs seen by two or more views")
+        mx, my = np.median(Xn[ok]), np.median(Yn[ok])
+        X, Y, Z = Xn - mx, Yn - my, Zn
+        c = c + mx * np.cos(phi) + my * np.sin(phi)
+        # string-neighbour prior for poorly constrained LEDs
+        prior = np.zeros((n_total, 2))
+        for sl in segs:
+            for j, arr in enumerate((X, Y)):
+                seg = arr[sl].copy()
+                bad = np.isnan(seg)
+                if bad.all():
+                    continue
+                if bad.any():
+                    ii = np.arange(len(seg)); seg[bad] = np.interp(ii[bad], ii[~bad], seg[~bad])
+                prior[sl, j] = _smooth_string(seg)
+        # residual-based robust weights
+        res = np.full((nv, n_total), np.nan)
+        for i in range(nv):
+            m = obs[i] & ~np.isnan(X) & ~np.isnan(Z)
+            rh, rz = view_resid(i, (phi[i], s[i], c[i], t[i]), X, Y, Z, m)
+            res[i, m] = np.hypot(rh, rz)
+        sig = max(np.nanmedian(res) / 1.18, 0.006)
+        wrob = np.where(np.isnan(res), 0.0, np.minimum(1.0, 2.0 * sig / np.maximum(res, 1e-12)))
+        # hard cut only where another view can vouch (>=3 observations); with two views
+        # a disagreement cannot be attributed, so both stay (Huber-weighted)
+        wrob[(res > 5.0 * sig) & (np.sum(~np.isnan(res), 0) >= 3)[None, :]] = 0.0
+        wrob = np.nan_to_num(wrob)
+        # per-view parameter update
+        for i in range(nv):
+            m = obs[i] & ~np.isnan(X) & ~np.isnan(Z) & (wrob[i] > 0)
+            if m.sum() < 8:
+                continue
+            sw = np.sqrt(wrob[i][m] * Wbase[i][m])
+            free_phi = (not fix_angles) and i > 0
+            free_s = i > 0
+            free_t = i > 0
+            p0 = np.array([phi[i], s[i], c[i], t[i]])
+            idx = [j for j, f in enumerate([free_phi, free_s, True, free_t]) if f]
+            lo = np.array([seed[i] - np.radians(max_angle_dev), 0.4, -5, -5.0])
+            hi = np.array([seed[i] + np.radians(max_angle_dev), 2.5, 5, 5.0])
+
+            def fun(q, i=i, m=m, sw=sw, p0=p0, idx=idx):
+                p = p0.copy(); p[idx] = q
+                rh, rz = view_resid(i, p, X, Y, Z, m)
+                return np.concatenate([sw * rh, sw * rz])
+            sol = least_squares(fun, p0[idx], bounds=(lo[idx], hi[idx]), method="trf",
+                                x_scale=1.0, max_nfev=20)
+            p0[idx] = sol.x
+            phi[i], s[i], c[i], t[i] = p0
+        if verbose and (it % 10 == 9 or it == iters - 1):
+            print(f"  iter {it + 1}: sigma={sig:.4f}  "
+                  f"angles={np.round(np.degrees(phi), 1).tolist()}")
+
+    Xf, Yf, Zf = led_step(X, Y, prior)
+    nviews = ((wrob > 0) & obs).sum(0)
+    nviews = np.where(np.isnan(Xf), 0, nviews)
+    X, Y, Z = Xf, Yf, Zf
+    interp = _fill_and_smooth(X, Y, Z, segs, node_names, smooth, verbose)
+    s_ = Z.max() - Z.min()
+    s_ = s_ if s_ > 0 else 1.0
+    Z = (Z - Z.min()) / s_
+    X = (X - np.median(X)) / s_
+    Y = (Y - np.median(Y)) / s_
+    view_rms = np.array([np.sqrt(np.nanmean(res[i] ** 2)) for i in range(nv)])
+    return {
+        "node": node_arr, "index": index_arr, "x": X, "y": Y, "z": Z,
+        "r": np.hypot(X, Y), "theta_deg": np.degrees(np.arctan2(Y, X)),
+        "nviews": nviews, "interp": interp, "fully_interp": nviews == 0,
+        "angles_deg": np.degrees(phi), "sigma": float(np.nanmedian(res) / 1.18), "camera_distance": D, "view_rms": view_rms, "used_views": kept,
+    }
 
 
 # --------------------------------------------------------------------------

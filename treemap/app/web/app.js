@@ -85,7 +85,7 @@ function selectTab(name) {
   if (name === "play") { mountTree($("tree3d")); loadLib(); }
   if (name === "schedule") loadSchedules();
   if (name === "map") { renderWizard(); pollStatus(); }
-  if (name === "settings") loadConfig();
+  if (name === "settings") { loadConfig(); if (window.Wave3) window.Wave3.loadReactions(); }
 }
 function mountTree(canvas) {
   if (!window.Tree3D || !canvas) return;
@@ -134,7 +134,7 @@ function renderLib() {
   const favs = lib.presets.filter((p) => p.favorite);
   $("favWrap").hidden = !favs.length;
   $("favRow").replaceChildren(...favs.map(presetCard));
-  const order = ["Classic", "Animated", "My scenes"], by = {};
+  const order = ["Classic", "Animated", "3D", "My scenes"], by = {};
   lib.presets.forEach((p) => { (by[groupOf(p)] = by[groupOf(p)] || []).push(p); });
   const names = order.filter((g) => by[g]).concat(Object.keys(by).filter((g) => !order.includes(g)));
   const frag = document.createDocumentFragment();
@@ -288,6 +288,7 @@ function renderPlay() {
   } else if (S.current && S.current.name) now = S.current.name;
   if (!S.power) now += " (off)";
   $("nowText").textContent = now;
+  if (window.Wave3) window.Wave3.onState(S);
   $("mqttStatus").textContent = "MQTT: " + ({ connected: "connected", off: "off", error: "error - check broker settings" }[S.mqtt] || S.mqtt || "off");
   renderNext();
   markActive();
@@ -506,7 +507,7 @@ const HINTS = {
   left: "Position 4. Last quarter turn counter-clockwise. Then build the 3D tree.",
 };
 const STEPS = ["Lights", "Camera", "Scan", "Build", "Done"];
-let wiz = { step: 1, mode: null, view: "front" };
+let wiz = { step: 1, mode: "blink", view: "front" };
 try { Object.assign(wiz, JSON.parse(localStorage.getItem("treemap.wiz") || "{}")); } catch (e) { /* ignore */ }
 let wizInit = false, camOn = false, scanning = false, abortCtl = null, solved = false;
 const saveWiz = () => { try { localStorage.setItem("treemap.wiz", JSON.stringify(wiz)); } catch (e) { /* private mode */ } };
@@ -517,11 +518,16 @@ function renderWizard() {
     wizInit = true;
     if (!localStorage.getItem("treemap.wiz") && isMapped()) wiz.step = 5;   // already mapped: show the finished screen
   }
-  if (wiz.mode === "phone" && !window.isSecureContext) wiz.mode = null;
+  if (CAM_MODES.includes(wiz.mode) && !window.isSecureContext) { wiz.mode = null; wizPhoneTried = true; }
   document.querySelectorAll("#tab-map .step").forEach((el) => el.hidden = el.id !== "step-" + wiz.step);
   $("dots").innerHTML = STEPS.map((n, i) => `<li class="${i + 1 < wiz.step ? "done" : i + 1 === wiz.step ? "cur" : ""}"><button type="button" data-s="${i + 1}"${i + 1 > wiz.step ? " disabled" : ""}><i></i>${n}</button></li>`).join("");
   $("dots").querySelectorAll("button").forEach((b) => b.onclick = () => gotoStep(+b.dataset.s));
   // step 2
+  const classic = wiz.mode === "phone" || wiz.mode === "droidcam";
+  $("chBlink").classList.toggle("sel", wiz.mode === "blink");
+  $("chWalk").classList.toggle("sel", wiz.mode === "walk");
+  $("chClassic").classList.toggle("sel", classic || classicOpen);
+  $("classicBox").hidden = !(classic || classicOpen);
   $("chPhone").classList.toggle("sel", wiz.mode === "phone");
   $("chDroid").classList.toggle("sel", wiz.mode === "droidcam");
   $("httpsNote").hidden = window.isSecureContext || !wizPhoneTried;
@@ -529,15 +535,21 @@ function renderWizard() {
   $("step2Next").disabled = !wiz.mode;
   // step 3
   renderViewPick();
-  const ph = wiz.mode === "phone";
+  const ph = CAM_MODES.includes(wiz.mode), walk = wiz.mode === "walk";
   $("phoneBox").hidden = !ph; $("droidView").hidden = ph;
+  $("viewCard").hidden = walk; $("walkCard").hidden = !walk;
+  $("btnScan").hidden = walk; $("btnWalk").hidden = !walk || walking; $("btnWalkFinish").hidden = !walking;
   $("btnCam").hidden = !ph || camOn; $("btnPreview").hidden = ph;
+  $("buildCard").hidden = walk;
+  $("walkBuilt").hidden = !walk;
+  if (window.Wave3) window.Wave3.onWizard();
   renderStatusParts();
   syncResources();
   if (wiz.step === 5) mountDone();
   saveWiz();
 }
-let wizPhoneTried = false;
+let wizPhoneTried = false, classicOpen = false, walking = false;
+const CAM_MODES = ["phone", "blink", "walk"];       // modes that use this phone's camera
 function gotoStep(n) {
   if (scanning) return;
   wiz.step = n; renderWizard();
@@ -561,11 +573,16 @@ async function testNodes(nodes, target) {
 }
 
 /* step 2 */
-$("chPhone").onclick = () => {
+const pickCamMode = (m) => {
   wizPhoneTried = true;
   if (!window.isSecureContext) { wiz.mode = null; renderWizard(); return; }
-  wiz.mode = "phone"; renderWizard();
+  wiz.mode = m; renderWizard();
 };
+$("chBlink").onclick = () => { classicOpen = false; pickCamMode("blink"); };
+$("chWalk").onclick = () => { classicOpen = false; pickCamMode("walk"); };
+$("chClassic").onclick = () => { classicOpen = true; if (!classicMode()) wiz.mode = null; renderWizard(); };
+const classicMode = () => wiz.mode === "phone" || wiz.mode === "droidcam";
+$("chPhone").onclick = () => pickCamMode("phone");
 $("chDroid").onclick = () => { wiz.mode = "droidcam"; renderWizard(); };
 $("useDroid").onclick = () => { wiz.mode = "droidcam"; renderWizard(); };
 const saveCam = debounce((v) => run(async () => {
@@ -599,13 +616,13 @@ function renderViewPick() {
   VIEWS.forEach((v) => $("pos-" + v).classList.toggle("sel", v === wiz.view));
   $("viewHint").textContent = HINTS[wiz.view];
   const n = VIEWS.filter((v) => views[v] && views[v].exists).length;
-  $("step3Next").disabled = n < 2 || scanning;
+  $("step3Next").disabled = (wiz.mode === "walk" ? !solved : n < 2) || scanning || walking;
 }
 
 /* resources: camera + mjpeg stream held only while needed */
 function syncResources() {
   const onMap = currentTab === "map";
-  const wantCam = onMap && wiz.step === 3 && wiz.mode === "phone";
+  const wantCam = onMap && wiz.step === 3 && CAM_MODES.includes(wiz.mode);
   if (!wantCam && camOn && !scanning) stopCamera();
   if (wantCam && !camOn && !camStarting && !camFailed) startCamera();
   const refining = ST && ST.mode === "refining";
@@ -634,7 +651,7 @@ async function startCamera() {
 function stopCamera() {
   if (window.MapCam) window.MapCam.close();
   camOn = false; $("camMsg").hidden = false; $("camMsg").textContent = "Camera is off";
-  if (wiz.mode === "phone") $("btnCam").hidden = false;
+  if (CAM_MODES.includes(wiz.mode)) $("btnCam").hidden = false;
 }
 $("btnCam").onclick = () => { camFailed = false; startCamera(); };
 
@@ -649,6 +666,7 @@ $("btnScan").onclick = async () => {
   if (ex && !(await askConfirm("Overwrite capture?", `A '${v}' capture already exists. Scan it again?`, "Rescan", false))) return;
   $("scanResult").textContent = "";
   if (wiz.mode === "phone") return scanPhone(v);
+  if (wiz.mode === "blink") return scanBlink(v);
   run(async () => { await api("api/capture/start", "POST", { view: v }); pollStatus(); });
 };
 $("btnPreview").onclick = () => run(async () => { await api("api/preview/start", "POST"); pollStatus(); });
@@ -678,6 +696,38 @@ async function scanPhone(v) {
     $("progBar").style.width = "100%";
     $("progText").textContent = `Done in ${Math.round(r.ms / 1000)} s`;
     $("scanResult").innerHTML = `Found ${r.found}/${r.total} <span class="${r.found / Math.max(1, r.total) > 0.6 ? "good" : "warn"}">${r.found / Math.max(1, r.total) > 0.6 ? "&#10003;" : "- low, try again"}</span>`;
+    await pollStatus();
+    const nx = nextView(); if (nx) { wiz.view = nx; renderViewPick(); saveWiz(); }
+  } catch (e) {
+    if (e && e.name === "AbortError") { $("progText").textContent = "Stopped"; }
+    else { $("progText").textContent = "Scan failed"; toast(friendly(e), "err"); }
+  } finally { abortCtl = null; setScanUi(false); renderViewPick(); }
+}
+
+const BLINK_PHASES = { sync: "Syncing clock...", pilot: "Finding the lights...", candidates: "Locked on", sampling: "Reading the blink codes...", upload: "Decoding...", done: "Done" };
+async function scanBlink(v) {
+  if (!window.isSecureContext) { toast("The phone camera needs the HTTPS address."); return; }
+  if (!camOn) { camFailed = false; await startCamera(); if (!camOn) return; }
+  const wrap = {
+    start: (vw) => api("api/blinkmap/start", "POST", { view: vw }),
+    time: () => api("api/blinkmap/time"),
+    finish: (p) => api("api/blinkmap/finish", "POST", p),
+    cancel: () => api("api/blinkmap/cancel", "POST"),
+  };
+  abortCtl = new AbortController(); setScanUi(true);
+  const ov = $("camOverlay"); ov.getContext("2d").clearRect(0, 0, ov.width, ov.height);
+  $("progBar").style.width = "0%"; $("progText").textContent = "Starting...";
+  try {
+    const r = await window.BlinkCam.run({ view: v, api: wrap, video: $("camVideo"), overlayCanvas: ov, signal: abortCtl.signal,
+      onProgress: (p) => {
+        const base = { sync: 0, pilot: 0.05, candidates: 0.2, sampling: 0.2, upload: 0.95, done: 1 }[p.phase] || 0, span = p.phase === "pilot" ? 0.15 : p.phase === "sampling" ? 0.75 : 0;
+        $("progBar").style.width = (100 * (base + span * (p.frac || 0))).toFixed(1) + "%";
+        $("progText").textContent = (BLINK_PHASES[p.phase] || p.phase) + (p.candidates ? ` (${p.candidates} candidates)` : "");
+      } });
+    $("progBar").style.width = "100%";
+    $("progText").textContent = `Done in ${Math.round(r.ms / 1000)} s`;
+    const ok = r.found / Math.max(1, r.total) > 0.6;
+    $("scanResult").innerHTML = `Found ${r.found}/${r.total} <span class="${ok ? "good" : "warn"}">${ok ? "&#10003;" : "- low, try again"}</span>`;
     await pollStatus();
     const nx = nextView(); if (nx) { wiz.view = nx; renderViewPick(); saveWiz(); }
   } catch (e) {
@@ -725,15 +775,18 @@ async function checkView(v, stamp) {
 }
 
 /* step 4: solve + fix heights */
+const solveBody = () => Object.assign({ threshold: +$("solveThr").value || (cfg && +cfg.threshold) || 40, mirror: $("solveMirror").checked },
+  wiz.mode === "blink" ? { solver: "views" } : {});
 const fmtEta = (s) => { if (s == null) return "--"; const m = Math.floor(s / 60); return m ? `${m}m ${s % 60}s` : `${s}s`; };
 $("btnSolve").onclick = () => run(async () => {
   $("btnSolve").disabled = true;
   try {
-    const r = await api("api/solve", "POST", { threshold: +$("solveThr").value, mirror: $("solveMirror").checked });
+    const r = await api("api/solve", "POST", solveBody());
     $("solveStats").innerHTML = `<table><tr><th>Node</th><th>LEDs</th><th>&ge;1 view</th><th>&ge;2 views</th><th>interp.</th><th>never</th></tr>`
       + r.nodes.map((s) => `<tr><td>${esc(s.node)}</td><td>${s.leds}</td><td>${s.seen_1plus}</td><td>${s.seen_2plus}</td><td>${s.interpolated}</td><td>${s.never_seen}</td></tr>`).join("")
       + `</table><p class="muted">${r.count} LEDs from views: ${esc(r.views_used.join(", "))}.</p>`;
     solved = true; $("refCard").hidden = false; $("step4Next").disabled = false;
+    if (window.Wave3) window.Wave3.fixCheck();
     toast("3D tree built. Next: fix bulb heights (or finish).", "ok");
     $("refCard").scrollIntoView({ behavior: "smooth", block: "center" });
     pollState(); pollStatus();

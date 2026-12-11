@@ -23,7 +23,34 @@ KEEPALIVE_S = 0.5         # WLED realtime times out ~2 s after the last packet
 CSV_HEADER = ["node", "index", "x", "y", "peak", "width", "height"]
 
 
-def plan_steps(count, parallel=3):
+def normalize_only(only, names, counts):
+    """Resolve `only` to a sorted list of (node_idx, led_idx) within range.
+
+    Items: int = flat index over all nodes in order (== LED index for one node);
+    (node, index) with node a name or node position. Out-of-range items are dropped."""
+    names = list(names)
+    out = set()
+    for it in only:
+        if isinstance(it, (tuple, list)):
+            nd, i = it
+            if isinstance(nd, str) and nd in names:
+                nd = names.index(nd)
+            elif isinstance(nd, str) and nd.isdigit():
+                nd = int(nd)
+            i = int(i)
+        else:
+            nd, i = None, int(it)
+            for k, c in enumerate(counts):
+                if i < c:
+                    nd = k
+                    break
+                i -= c
+        if isinstance(nd, int) and 0 <= nd < len(counts) and 0 <= i < counts[nd]:
+            out.add((nd, i))
+    return sorted(out)
+
+
+def plan_steps(count, parallel=3, only=None, names=None):
     """Step list for `count` LEDs (int) or per-node counts (list of ints).
 
     Step 0 = all off ("dark"), step 1 = all on ("mask"), then for each node the
@@ -31,10 +58,17 @@ def plan_steps(count, parallel=3):
     idx[s+2k] (k = ceil(n/3)) in pure red, green, blue.
     Each step: {step, kind, leds}; leds is "all_off", "all_on" or a list of
     {node, index, color}. parallel=1 lights one LED per step (white).
+    only=[...] (touch-up subset; see normalize_only): dark, mask, then exactly one
+    white LED per step, sequentially, ignoring `parallel`.
     """
     counts = [count] if isinstance(count, int) else list(count)
     steps = [{"step": 0, "kind": "dark", "leds": "all_off"},
              {"step": 1, "kind": "mask", "leds": "all_on", "level": MASK_LEVEL}]
+    if only is not None:
+        for ni, i in normalize_only(only, names or [], counts):
+            steps.append({"step": len(steps), "kind": "par",
+                          "leds": [{"node": ni, "index": i, "color": [255, 255, 255]}]})
+        return steps
     p = max(1, min(3, int(parallel)))
     for ni, n in enumerate(counts):
         k = -(-n // p)
@@ -50,11 +84,13 @@ def plan_steps(count, parallel=3):
 
 
 class PhoneMapSession:
-    def __init__(self, nodes, lighter_factory, settle_ms=250, parallel=3):
+    def __init__(self, nodes, lighter_factory, settle_ms=250, parallel=3, only=None):
         self.nodes = nodes
         self.lighter_factory = lighter_factory
         self.settle_ms = int(settle_ms)
-        self.steps = plan_steps([n["count"] for n in nodes], parallel)
+        self.only = None if only is None else list(only)
+        self.steps = plan_steps([n["count"] for n in nodes], parallel, only=self.only,
+                                names=[n["name"] for n in nodes])
         self.session_id = uuid.uuid4().hex[:12]
         self.view = None
         self.lighter = None
@@ -136,6 +172,17 @@ class PhoneMapSession:
         """Write captures/<view>.csv (map_tree format). rows: dicts with node (name or
         index), index, x, y, peak. Returns {csv, rows}."""
         names = [n["name"] for n in self.nodes]
+        if self.only is not None:  # touch-up: merge into the existing view csv
+            fixed_rows = []
+            for r in rows:
+                node = r["node"]
+                if isinstance(node, int) or (isinstance(node, str) and node.isdigit()
+                                             and node not in names):
+                    node = names[int(node)]
+                fixed_rows.append(dict(r, node=node))
+            res = merge_touchup(capture_dir, view, fixed_rows, frame_w, frame_h)
+            self.cancel()
+            return res
         norm = []
         for r in rows:
             node = r["node"]
@@ -176,3 +223,57 @@ class PhoneMapSession:
                 self.lighter.close()
             except Exception as e:
                 print("phonemap cleanup:", e)
+
+
+def merge_touchup(capture_dir, view, new_rows, frame_w=None, frame_h=None):
+    """Replace the rows for (node, index) pairs in new_rows inside captures/<view>.csv.
+
+    new_rows: dicts with node (name), index, x, y, peak (pixels in the new frame of
+    size frame_w x frame_h; rescaled if that differs from the file's frame). Rows not
+    in the file are added; other rows are untouched; LEDs that were requested but not
+    detected simply have no new row, so their old row stays. If the csv is missing it
+    is created from new_rows. Returns {csv, rows, replaced, added}."""
+    path = Path(capture_dir) / f"{view}.csv"
+    old = []
+    fw, fh = frame_w, frame_h
+    sx = sy = 1.0
+    if path.exists():
+        with open(path, newline="") as f:
+            old = list(csv.DictReader(f))
+        if old:
+            ow, oh = int(old[0]["width"]), int(old[0]["height"])
+            sx = ow / fw if fw else 1.0
+            sy = oh / fh if fh else 1.0
+            fw, fh = ow, oh
+    if not fw or not fh:
+        raise ValueError("frame_w/frame_h required when no existing csv")
+    new = {}
+    for r in new_rows:
+        new[(str(r["node"]), int(r["index"]))] = [
+            str(r["node"]), int(r["index"]), int(round(float(r["x"]) * sx)),
+            int(round(float(r["y"]) * sy)), f"{float(r.get('peak', 0.0)):.1f}", int(fw), int(fh)]
+    out, seen, replaced, order = [], set(), 0, {}
+    for r in old:
+        k = (r["node"], int(r["index"]))
+        order.setdefault(r["node"], len(order))
+        if k in new:
+            out.append(new[k])
+            replaced += 1
+        else:
+            out.append([r["node"], int(r["index"]), r["x"], r["y"], r["peak"], r["width"], r["height"]])
+        seen.add(k)
+    added = 0
+    for k, row in new.items():
+        if k not in seen:
+            order.setdefault(k[0], len(order))
+            out.append(row)
+            added += 1
+    out.sort(key=lambda r: (order[r[0]], int(r[1])))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    with open(tmp, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(CSV_HEADER)
+        w.writerows(out)
+    tmp.replace(path)
+    return {"csv": str(path), "rows": len(out), "replaced": replaced, "added": added}
