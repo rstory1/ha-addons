@@ -55,6 +55,9 @@
     "POST effects/params": (b) => { if (b.brightness != null) state.brightness = b.brightness; if (b.speed != null) state.speed = b.speed; return status.params; },
     "GET scenes": () => ({ scenes: [] }), "GET scene/current": () => ({ prompt: "", recipe: { name: "Warm twinkle", layers: [] } }),
     "POST scene/generate": (b) => ({ recipe: { name: "Snowy gold", description: b.prompt }, warnings: [] }),
+    "POST blinkmap/start": () => ({ session_id: "mockblink", t0_epoch_ms: Date.now() + 3000, groups: 3, symbol_ms: 100 }),
+    "POST blinkmap/replay": (b) => ({ t0_epoch_ms: Date.now() + 2000, group: b.group, session_id: b.session }),
+    "POST blinkmap/finish": () => ({ found: 162, total: 300, saved: true, info: { low_conf: 3, replays: 1 } }),
     "POST phonemap/start": () => ({ session_id: "mock" + (++sid), steps_total: 6, settle_ms: 150, leds_total: 300 }),
     "POST solve": () => ({ count: 300, views_used: ["front", "right"], nodes: [{ node: "A", leds: 150, seen_1plus: 140, seen_2plus: 120, interpolated: 10, never_seen: 0 }, { node: "B", leds: 150, seen_1plus: 138, seen_2plus: 118, interpolated: 12, never_seen: 0 }] }),
   };
@@ -76,5 +79,32 @@
     else return new Response(JSON.stringify({ detail: "mock: not implemented " + key }), { status: 404, headers: { "Content-Type": "application/json" } });
     return new Response(JSON.stringify(out), { status: 200, headers: { "Content-Type": "application/json" } });
   };
+  /* mocked camera + BlinkCam: cycles steady / amber / red / replaying so the scan UI can be reviewed without a phone.
+     ?mock=1&hold=green|amber|red|replay freezes one state (for screenshots). */
+  const hold = (/[?&]hold=(\w+)/.exec(location.search) || [])[1];
+  function installCam() {
+    if (window.MapCam) {
+      window.MapCam.open = async (v) => { v.style.background = "linear-gradient(#10261a,#050d08)"; return { width: 1920, height: 1080, deviceId: "mock", kind: "wide", name: "Wide (1x)", cameras: [{ deviceId: "mock", name: "Wide (1x)" }], desc: "1920×1080 · Wide (1x)" }; };
+      window.MapCam.current = () => ({ kind: "wide", width: 1920, height: 1080 });
+      window.MapCam.close = () => {};
+    }
+    window.BlinkCam = { run: async (o) => {
+      const states = hold ? [hold] : ["green", "green", "amber", "red", "replay", "green"];
+      let i = 0;
+      await o.api.start(o.view);
+      for (let k = 0; k < (hold ? 1e6 : 18); k++) {
+        if (o.signal && o.signal.aborted) { const e = new Error("aborted"); e.name = "AbortError"; throw e; }
+        const st = states[i++ % states.length], rp = st === "replay";
+        const steady = rp ? "red" : st;
+        o.onProgress({ phase: "sampling", frac: (k + 1) / 18, group: k % 3, groups: 3, candidates: 120 + k, steady,
+          drift_px: { green: 0.8, amber: 3.4, red: 9.7 }[steady], gyro: true, replaying_group: rp ? 1 : null });
+        await new Promise((r) => setTimeout(r, hold ? 400 : 700));
+      }
+      const res = await o.api.finish({ view: o.view, tracks: [] });
+      return { found: res.found, total: res.total, saved: true, ms: 12000, replays: 1, notes: [] };
+    } };
+  }
+  if (window.MapCam && document.readyState !== "loading") installCam(); else document.addEventListener("DOMContentLoaded", installCam);
+  window.addEventListener("load", installCam);
   console.info("dev_mock active");
 })();

@@ -31,6 +31,7 @@ import json
 import math
 import threading
 import time
+import uuid
 from pathlib import Path
 
 import numpy as np
@@ -101,7 +102,11 @@ def slot_symbols(schedule):
 
 
 def group_t0(schedule, g):
-    """Server epoch ms at which repeat 0 of group g's code starts."""
+    """Server epoch ms at which repeat 0 of group g's code starts.  A group that was replayed
+    (BlinkPlayer.replay_group) carries its own start in schedule["group_t0_override"] {g: epoch ms}."""
+    ov = schedule.get("group_t0_override") or {}
+    if g in ov:
+        return float(ov[g])
     return schedule["t0_epoch_ms"] + g * slot_symbols(schedule) * schedule["symbol_ms"]
 
 
@@ -150,6 +155,8 @@ class BlinkPlayer:
         self._errors = collections.deque(maxlen=20000)  # send-time error per symbol, ms (actual - scheduled)
         self._error = None
         self._pc0 = None
+        self.replays = []                               # [{group, t_start_epoch_ms, t0_epoch_ms}] slots played again
+        self._replay_end = None                         # perf_counter end of the running replay slot
         self.total_symbols = self.groups * self.schedule["slot_symbols"]
         if self.loop:
             self.schedule["loop"] = True
@@ -219,6 +226,60 @@ class BlinkPlayer:
             self._error = str(e)
             self._state = "error"
 
+    def _run_slot(self, g, pc0):
+        """Play group g's slot (pilot + repeats of its code) once, starting at perf_counter pc0."""
+        try:
+            sym = self.symbol_ms / 1000.0
+            slot = self.schedule["slot_symbols"]
+            self.lighter.all_off()
+            for w in range(slot):
+                self._wait_until(pc0 + w * sym)
+                if self._stop.is_set():
+                    break
+                self._send(self._on_vector(g * slot + w))
+                self._errors.append((time.perf_counter() - (pc0 + w * sym)) * 1000)
+                self._sym = g * slot + w
+            else:
+                self._wait_until(pc0 + slot * sym)
+            self.lighter.all_off()
+            self._state = "stopped" if self._stop.is_set() else "done"
+        except Exception as e:
+            self._error = str(e)
+            self._state = "error"
+
+    def replay_group(self, g, max_per_group=2):
+        """Play just group g's slot again (the phone was shaken during the first pass).  Returns
+        {group, t_start_epoch_ms, t0_epoch_ms, symbol_ms, slot_symbols, replay}: the slot starts lead_ms
+        from now, its code at t0_epoch_ms.  The main schedule (decoder timing of the other groups) is unchanged."""
+        if self.loop or self.lighter is None or self._thread is None:
+            raise RuntimeError("no running blink scan to replay")
+        g = int(g)
+        if not 0 <= g < self.groups:
+            raise ValueError(f"group must be 0..{self.groups - 1}")
+        if sum(1 for r in self.replays if r["group"] == g) >= max_per_group:
+            raise RuntimeError(f"group {g} was already replayed {max_per_group} times")
+        old = self._thread
+        if old.is_alive():                               # the first pass is only just ending
+            old.join(timeout=5)
+            if old.is_alive():
+                raise RuntimeError("the first pass is still running")
+        if self._stop.is_set():
+            raise RuntimeError("scan was stopped")
+        pc_now, epoch_now = time.perf_counter(), time.time() * 1000.0
+        pc0 = pc_now + self.lead_ms / 1000.0
+        start_epoch = epoch_now + self.lead_ms
+        info = {"group": g, "t_start_epoch_ms": start_epoch,
+                "t0_epoch_ms": start_epoch + self.pilot_symbols * self.symbol_ms,
+                "symbol_ms": self.symbol_ms, "slot_symbols": self.schedule["slot_symbols"],
+                "replay": len(self.replays) + 1}
+        self.replays.append(dict(info))
+        self._pc0 = pc0
+        self._replay_end = pc0 + self.schedule["slot_symbols"] * self.symbol_ms / 1000.0
+        self._state = "running"
+        self._thread = threading.Thread(target=self._run_slot, args=(g, pc0), daemon=True)
+        self._thread.start()
+        return info
+
     def start(self):
         if self._thread is not None:
             raise RuntimeError("already started")
@@ -251,35 +312,141 @@ class BlinkPlayer:
         err = self._errors
         return {"state": self._state, "symbol": self._sym,
                 "symbols_total": self.total_symbols,
-                "remaining_ms": max(0.0, (self._pc0 - time.perf_counter()) * 1000 +
-                                    self.total_symbols * self.symbol_ms)
+                "remaining_ms": max(0.0, ((self._replay_end - time.perf_counter()) * 1000 if self._replay_end
+                                          else (self._pc0 - time.perf_counter()) * 1000 + self.total_symbols * self.symbol_ms))
                 if self._pc0 is not None and self._state == "running" and not self.loop else 0.0,
+                "replays": len(self.replays),
                 "max_send_error_ms": max(err) if err else 0.0,
                 "error": self._error, "loop": self.loop, "schedule": self.schedule}
 
 
 # ---------------------------------------------------------------- decoder
-def _window_means(ts, cs, starts, ends):
-    """Mean of samples with ts in [start, end) for each window (NaN when empty)."""
+# Safety rules (a wrong ID puts a bulb in the wrong place, which is worse than a miss):
+#   * samples are [t_ms, v] or [t_ms, v, w], w in 0..1 (0 invalid frame, 0.5 gyro-only, 1 image-locked)
+#   * a symbol with too little valid weight abstains
+#   * a bit is accepted only when >= 2 repeats vote for it with margin >= VOTE_MARGIN and none votes
+#     strongly (>= STRONG_AGAINST) against it; the bit margin must be >= MIN_BIT_MARGIN
+#   * the final word must pass parity, be in range / in its group, and re-match the code template in
+#     >= 2 repeats (symbol level); repeats with steps / level drift (disc slipping) do not count
+#   * a track carries a 0..1 confidence; below min_conf it is dropped
+#   * the same ID decoded twice: close -> keep the more confident one; far apart -> drop both
+VOTE_MARGIN = 0.15
+STRONG_AGAINST = 0.80
+MIN_BIT_MARGIN = 0.18
+MIN_SYM_WEIGHT = 0.9          # valid-frame weight a symbol window needs (capped by what the frame rate offers)
+SINGLE_MARGIN = 0.6           # a lone vote (the other repeats' symbol was dropped for everybody) needs this margin
+MIN_SYNC_Q = 0.25
+BAD_SYMBOL = 0.5              # symbol mean farther than this x contrast from its expected level = mismatch
+GOOD_REPEAT = 0.15            # a repeat is consistent when at most this fraction of its symbols mismatch
+MAX_LEVEL_RATIO = 1.8         # ON level may not change more than this between consistent repeats
+MIN_CONF = 0.35
+DUP_PX = 6.0                  # same ID decoded at positions farther apart than this (at 1920 px) is a conflict
+SAME_SPOT_PX = 1.0            # different IDs decoded at one spot by different passes of a group: conflict
+
+
+def parse_samples(raw):
+    """-> (t, v, w) float arrays sorted by t.  Accepts [[t, v], ...], [[t, v, w], ...] or a mix;
+    w defaults to 1, is clipped to 0..1, and non-finite w / v mean w = 0 (frame missing)."""
+    empty = (np.zeros(0), np.zeros(0), np.zeros(0))
+    if raw is None or len(raw) == 0:
+        return empty
+    try:
+        a = np.asarray(raw, dtype=float)
+        if a.ndim != 2 or a.shape[1] < 2:
+            raise ValueError
+    except (ValueError, TypeError):
+        rows = []
+        for s in raw:
+            try:
+                rows.append((float(s[0]), float(s[1]), float(s[2]) if len(s) > 2 and s[2] is not None else 1.0))
+            except (TypeError, ValueError, IndexError):
+                continue
+        a = np.array(rows, dtype=float).reshape(-1, 3)
+    if a.shape[1] == 2:
+        a = np.column_stack([a, np.ones(len(a))])
+    a = a[:, :3]
+    a = a[np.isfinite(a[:, 0])]
+    if not len(a):
+        return empty
+    a = a[np.argsort(a[:, 0], kind="stable")]
+    t, v, w = a[:, 0], a[:, 1], a[:, 2]
+    w = np.where(np.isfinite(w) & np.isfinite(v), np.clip(w, 0.0, 1.0), 0.0)
+    return t, np.where(np.isfinite(v), v, 0.0), w
+
+
+def code_row(v, B):
+    """Expected symbols (1 = ON) of one repeat for value v (>=1) with B id bits."""
+    bits = [(v >> (B - 1 - k)) & 1 for k in range(B)]
+    bits.append(sum(bits) & 1)
+    row = list(SYNC)
+    for b in bits:
+        row += [b, 1 - b]
+    return np.array(row, np.uint8)
+
+
+def _weighted_windows(ts, cw, cwv, starts, ends):
+    """(sum of weights, weighted mean) of the samples with ts in [start, end) for each window."""
     lo = np.searchsorted(ts, starts, "left")
     hi = np.searchsorted(ts, ends, "left")
-    cnt = hi - lo
-    out = np.full(len(starts), np.nan)
-    ok = cnt > 0
-    out[ok] = (cs[hi[ok]] - cs[lo[ok]]) / cnt[ok]
-    return out
+    sw = cw[hi] - cw[lo]
+    mean = np.full(len(starts), np.nan)
+    ok = sw > 1e-9
+    mean[ok] = (cwv[hi[ok]] - cwv[lo[ok]]) / sw[ok]
+    return sw, mean
+
+
+def _row_nanmean(a):
+    ok = np.isfinite(a)
+    return np.where(ok.any(1), np.where(ok, a, 0.0).sum(1) / np.maximum(1, ok.sum(1)), np.nan)
+
+
+def _read_bits(m, avail, elig, min_votes, dead=None):
+    """Per-bit repeat vote.  m (R,nb) pair margins, avail (R,nb) 1 / .5 / 0, elig (R,) bool.
+    -> dict(bits, margin (nb), agree (nb), votes (nb)) or the failure name 'weak'."""
+    R, nb = m.shape
+    e = elig[:, None] & (avail > 0)
+    if dead is not None:                  # symbols dropped for everybody are no evidence: neither for nor against
+        e = e & ~dead
+    thr = np.where(avail >= 1, VOTE_MARGIN, 0.67 * VOTE_MARGIN)
+    against = np.where(avail >= 1, STRONG_AGAINST, 9.0)       # a half pair (one symbol missing) never vetoes a bit alone
+    pos, neg = e & (m >= thr), e & (m <= -thr)
+    spos, sneg = e & (m >= against), e & (m <= -against)
+    n1, n0 = pos.sum(0), neg.sum(0)
+    bits = (n1 > n0).astype(int)
+    sup = np.maximum(n1, n0)
+    opp_strong = np.where(bits > 0, sneg.sum(0), spos.sum(0))
+    need = np.full(nb, min_votes)
+    if dead is not None:                  # fewer live observations than min_votes: all of them must vote, strongly
+        need = np.minimum(need, np.maximum(1, e.sum(0)))
+        lone = need < min_votes
+        if lone.any():
+            vm = (np.abs(m) * np.where(bits[None] > 0, pos, neg)).max(0)
+            if (vm[lone] < SINGLE_MARGIN).any():
+                return "weak"
+    if (sup < need).any() or (n1 == n0).any() or (opp_strong > 0).any():
+        return "weak"
+    agree_mask = np.where(bits[None] > 0, pos, neg)
+    margin = (np.abs(m) * agree_mask).sum(0) / np.maximum(1, agree_mask.sum(0))
+    if margin.min() < MIN_BIT_MARGIN:
+        return "weak"
+    other = np.where(bits[None] > 0, neg, pos).sum(0)
+    return {"bits": bits, "margin": margin, "agree": sup / (sup + other), "votes": sup}
 
 
 def decode_tracks(tracks, schedule, clock_offset_ms=0.0, frame_w=None, frame_h=None,
-                  refine=True, min_range=5.0, min_conf=0.2, info=None, search_symbols=2.0):
-    """Decode phone tracks into mapping rows.
+                  refine=True, min_range=5.0, min_conf=MIN_CONF, info=None, search_symbols=2.0,
+                  slip_rescue=False):
+    """Decode phone tracks into mapping rows (safe: abstain rather than guess).
 
-    tracks: [{x, y, group (default 0), samples: [[t_ms, brightness], ...]}] with t_ms on the
-    phone clock; server time = t_ms + clock_offset_ms.  A track of group g is only read in
-    group g's slot.  Returns rows {node, index, x, y, peak, width, height, confidence, track}
-    sorted by (node, index).  The clock offset is refined per group from the sync pattern, by
-    searching +-search_symbols symbols (default 2.0) around the measured offset, which covers
-    WLED/UDP latency, clock-sync error and a jittery frame timeline.
+    tracks: [{x, y, group (default 0), t0_ms (optional), samples: [[t_ms, brightness(, weight)], ...]}] with
+    t_ms on the phone clock; server time = t_ms + clock_offset_ms.  weight 0..1 (0 invalid frame, 0.5
+    gyro-only predicted, 1 image-locked; default 1).  A track of group g is only read in group g's slot;
+    t0_ms (server epoch ms of repeat 0) lets a track come from a replayed pass of the group while the
+    other tracks of that group come from the original pass (both are merged, see the duplicate rules).
+    Returns rows {node, index, x, y, peak, width, height, confidence, track, global, ...} sorted by
+    (node, index).  The clock offset is refined per slot from the sync pattern, by searching
+    +-search_symbols symbols around the measured offset.
+    slip_rescue: accept a track with one disc-slip repeat when two other repeats form a verified word.
     `info` (dict) receives refine_ms (per group), counters, per-track status and per-group counts.
     """
     sym = schedule["symbol_ms"]
@@ -288,43 +455,75 @@ def decode_tracks(tracks, schedule, clock_offset_ms=0.0, frame_w=None, frame_h=N
     n = schedule["n"]
     B = schedule["bits"]
     G = int(schedule.get("groups", 1))
+    min_votes = min(2, R)
     rep_off = np.arange(R)[:, None] * P * sym                        # (R,1)
     k = np.arange(P)[None, :]
-    sym_start = {g: group_t0(schedule, g) + rep_off + k * sym for g in range(G)}   # (R,P) each
     a_off, b_off = 0.2 * sym, 0.85 * sym                              # sampling window in a symbol
 
-    prep, tgroup = [], []
+    def t0_of(g, tr):
+        v = tr.get("t0_ms")
+        try:
+            return float(v) if v is not None and math.isfinite(float(v)) else None
+        except (TypeError, ValueError):
+            return None
+
+    starts = {}
+
+    def slot_starts(key):
+        if key not in starts:
+            g, t0 = key
+            base = group_t0(schedule, g) if t0 is None else t0
+            starts[key] = base + rep_off + k * sym
+        return starts[key]
+
+    prep, tgroup, tkey = [], [], []
     for tr in tracks:
-        g = int(tr.get("group", 0) or 0)
+        try:
+            g = int(tr.get("group", 0) or 0)
+        except (TypeError, ValueError):
+            g = -1
         tgroup.append(g)
-        s = np.asarray(tr.get("samples") or [], dtype=float).reshape(-1, 2)
-        if not 0 <= g < G or len(s) < R * P // 2:
+        key = (g, t0_of(g, tr))
+        tkey.append(key)
+        ts, vs, ws = parse_samples(tr.get("samples"))
+        if not 0 <= g < G or ws.sum() < R * P // 2:
             prep.append(None)
             continue
-        s = s[np.argsort(s[:, 0])]
-        ts = s[:, 0] + clock_offset_ms
-        cs = np.concatenate([[0.0], np.cumsum(s[:, 1])])
-        lo, hi = np.percentile(s[:, 1], [3, 97])
-        prep.append((ts, cs, hi - lo))
+        ts = ts + clock_offset_ms
+        cw = np.concatenate([[0.0], np.cumsum(ws)])
+        cwv = np.concatenate([[0.0], np.cumsum(ws * vs)])
+        good = ws >= 0.5
+        vv = vs[good] if good.sum() >= 8 else vs[ws > 0]
+        lo, hi = np.percentile(vv, [3, 97]) if len(vv) else (0.0, 0.0)
+        dt = float(np.median(np.diff(ts))) if len(ts) > 2 else 33.0
+        exp_n = max(0.5, (b_off - a_off) / max(dt, 1.0))              # samples a symbol window should hold
+        prep.append((ts, cw, cwv, hi - lo, exp_n))
 
-    def sym_means(p, g, delta):
-        ts, cs, _ = p
-        st = (sym_start[g] + delta).ravel()
-        return _window_means(ts, cs, st + a_off, st + b_off).reshape(R, P)
+    def sym_stats(p, key, delta, cols=None):
+        """(S, F): weighted symbol means (NaN = abstain) and valid-weight fraction, (R, P) or (R, len(cols))."""
+        ts, cw, cwv, _, exp_n = p
+        st = slot_starts(key) + delta
+        if cols is not None:
+            st = st[:, cols]
+        shp = st.shape
+        sw, mean = _weighted_windows(ts, cw, cwv, st.ravel() + a_off, st.ravel() + b_off)
+        need = max(0.3, min(MIN_SYM_WEIGHT, 0.5 * exp_n))
+        mean = np.where(sw >= need, mean, np.nan)
+        return mean.reshape(shp), np.clip(sw / exp_n, 0, 1).reshape(shp)
 
-    # ---- clock refinement from the sync pattern, one offset per group
-    refine_g = [0.0] * G
+    # ---- clock refinement from the sync pattern, one offset per slot (group, replay start)
+    keys = sorted({kk for p, kk in zip(prep, tkey) if p is not None}, key=lambda z: (z[0], z[1] is not None, z[1] or 0))
+    refine_k = {}
     if refine:
         deltas = np.arange(-search_symbols * sym, search_symbols * sym + 1e-6, sym / 25.0)
-        found_any = []
-        for g in range(G):
+        for key in keys:
             score = np.zeros(len(deltas))
-            for p, tg in zip(prep, tgroup):
-                if p is None or tg != g or p[2] < min_range:
+            for p, kk in zip(prep, tkey):
+                if p is None or kk != key or p[3] < min_range:
                     continue
                 for di, d in enumerate(deltas):
-                    S = sym_means(p, g, d)[:, :4]
-                    v = (S[:, 0] + S[:, 1] - S[:, 2] - S[:, 3]) / (2 * p[2])
+                    S = sym_stats(p, key, d, cols=slice(0, 4))[0]
+                    v = (S[:, 0] + S[:, 1] - S[:, 2] - S[:, 3]) / (2 * p[3])
                     score[di] += max(0.0, float(np.nanmean(v))) if np.isfinite(v).any() else 0.0
             if score.max() > 0:
                 pk = int(np.argmax(score))      # centre of the contiguous plateau around the peak
@@ -334,86 +533,206 @@ def decode_tracks(tracks, schedule, clock_offset_ms=0.0, frame_w=None, frame_h=N
                 hi_i = pk
                 while hi_i + 1 < len(score) and score[hi_i + 1] >= 0.93 * score.max():
                     hi_i += 1
-                refine_g[g] = float(0.5 * (deltas[lo_i] + deltas[hi_i]))
-                found_any.append(g)
-            else:
-                refine_g[g] = None
-        med = float(np.median([refine_g[g] for g in found_any])) if found_any else 0.0
-        refine_g = [med if v is None else v for v in refine_g]
+                refine_k[key] = float(0.5 * (deltas[lo_i] + deltas[hi_i]))
+        found = [refine_k[kk] for kk in keys if kk in refine_k]
+        med = float(np.median(found)) if found else 0.0
+        for key in keys:
+            refine_k.setdefault(key, med)
+    refine_g = [refine_k.get((g, None), refine_k.get(next((kk for kk in refine_k if kk[0] == g), None), 0.0))
+                if refine_k else 0.0 for g in range(G)]
+    if refine and refine_k:
+        med = float(np.median(list(refine_k.values())))
+        refine_g = [refine_k.get((g, None), next((v for kk, v in refine_k.items() if kk[0] == g), med))
+                    for g in range(G)]
 
     cands = {}
-    stats = {"tracks": len(tracks), "no_signal": 0, "no_sync": 0, "weak": 0,
-             "parity": 0, "range": 0, "dup": 0}
+    stats = {"tracks": len(tracks), "no_signal": 0, "no_sync": 0, "weak": 0, "parity": 0, "range": 0,
+             "dup": 0, "inconsistent": 0, "dup_conflict": 0}
     status = ["no_signal"] * len(tracks)
     per_group = [{"tracks": 0, "decoded": 0} for _ in range(G)]
+    allc = []                                                       # every accepted decode (before duplicate rules)
+
+    def verify(S, F, v, elig, mid_r, C):
+        """Re-match the code template for word v.  -> per-repeat mismatch fraction, levels, sigma, wfrac."""
+        E = code_row(v, B).astype(bool)[None].repeat(R, 0)
+        fin = np.isfinite(S)
+        L1 = np.full(R, np.nan)
+        L0 = np.full(R, np.nan)
+        for r in range(R):
+            a, b = S[r][E[r] & fin[r]], S[r][~E[r] & fin[r]]
+            if len(a):
+                L1[r] = np.median(a)
+            if len(b):
+                L0[r] = np.median(b)
+        on_l = np.nanmedian(L1[elig]) if np.isfinite(L1[elig]).any() else np.nan
+        off_l = np.nanmedian(L0[elig]) if np.isfinite(L0[elig]).any() else np.nan
+        L1 = np.where(np.isfinite(L1), L1, on_l)
+        L0 = np.where(np.isfinite(L0), L0, off_l)
+        lvl = np.where(E, L1[:, None], L0[:, None])
+        dev = S - lvl
+        bad = fin & (np.abs(dev) > BAD_SYMBOL * C)
+        nf = np.maximum(1, fin.sum(1))
+        err = np.where(fin.sum(1) >= 0.5 * P, bad.sum(1) / nf, 1.0)
+        return err, L1, L0, dev, fin
+
+    pre = {}
     for ti, (tr, p, g) in enumerate(zip(tracks, prep, tgroup)):
         if 0 <= g < G:
             per_group[g]["tracks"] += 1
-        if p is None or p[2] < min_range:
+        if p is None or p[3] < min_range:
             stats["no_signal"] += 1
             continue
-        S = sym_means(p, g, refine_g[g])
+        key = tkey[ti]
+        S, F = sym_stats(p, key, refine_k.get(key, 0.0) if refine else 0.0)
         fin = np.isfinite(S)
         if fin.sum() < S.size * 0.5:
             stats["no_signal"] += 1
             continue
-        lo, hi = float(np.nanmin(S)), float(np.nanmax(S))
+        lo, hi = np.percentile(S[fin], [5, 95])
         rng = hi - lo
         if rng < min_range:
             stats["no_signal"] += 1
             continue
-        mid = 0.5 * (lo + hi)
-        Sf = np.where(fin, S, mid)
-        on = Sf[:, :2].mean(1)
-        off = Sf[:, 2:4].mean(1)
-        q = np.where((on > mid) & (off < mid), np.clip((on - off) / rng, 0, 1), 0.0)
-        W = float(q.sum())
-        if W < 0.5:
+        # per-repeat sync quality
+        on_r, off_r = _row_nanmean(S[:, :2]), _row_nanmean(S[:, 2:4])
+        mid_g = 0.5 * (lo + hi)
+        q = np.where(np.isfinite(on_r) & np.isfinite(off_r) & (on_r > mid_g) & (off_r < mid_g),
+                     np.clip((on_r - off_r) / rng, 0, 1), 0.0)
+        sync_ok = q >= MIN_SYNC_Q                  # repeats whose sync pattern is intact (levels / contrast come from these)
+        with np.errstate(all="ignore"):
+            spread = np.array([np.ptp(S[r][fin[r]]) if fin[r].sum() >= 4 else 0.0 for r in range(R)])
+        elig = np.ones(R, bool)                    # every repeat may vote: the template re-match below is the alignment check
+        if sync_ok.sum() < 1 or (sync_ok.sum() < min_votes and q.sum() < 0.5):
             stats["no_sync"] += 1
             status[ti] = "no_sync"
             continue
-        dpairs = np.clip((Sf[:, 4::2] - Sf[:, 5::2]) / rng, -1, 1)    # (R, B+1)
-        wts = np.clip(q, 0.4, 1.0)         # a repeat with a damaged sync symbol still votes, with less weight
-        dbar = (wts[:, None] * dpairs).sum(0) / wts.sum()
-        bits = (dbar > 0).astype(int)
-        if bits.sum() % 2:
-            stats["parity"] += 1
-            status[ti] = "parity"
+        C = float(np.median((on_r - off_r)[sync_ok]))
+        # a repeat with no signal at all (occluded) or mostly missing frames abstains: that is a gap, not a slip
+        elig = (spread >= 0.35 * C) & (fin.sum(1) >= 0.5 * P)
+        mid_r = np.where(sync_ok, 0.5 * (on_r + off_r), float(np.median((0.5 * (on_r + off_r))[sync_ok])))
+        mid_r = np.where(np.isfinite(mid_r), mid_r, mid_g)
+        # Manchester pair margins.  A pair with a single missing symbol is read against the mid level
+        # (half the margin); one with both missing carries no vote.
+        fa, fb = fin[:, 4::2], fin[:, 5::2]
+        avail = np.where(fa & fb, 1.0, np.where(fa | fb, 0.5, 0.0))
+        A = np.where(fa, S[:, 4::2], mid_r[:, None])
+        Bm = np.where(fb, S[:, 5::2], mid_r[:, None])
+        m = np.where(avail > 0, np.clip((A - Bm) / C, -1.5, 1.5), 0.0)
+        pre[ti] = (S, F, rng, C, elig, m, avail, mid_r)
+
+    # a pair that reads neutral on >= 8 % (and >= 3) of a slot's LEDs (the ones whose bit needed the dropped frame) was
+    # dropped / coalesced on the strip for everybody: no evidence either way
+    dead_of = {}
+    for key in keys:
+        ms = [pre[ti][5] for ti in pre if tkey[ti] == key]
+        if len(ms) >= 6:
+            neutral = np.abs(np.array(ms)) < 0.12
+            dead_of[key] = (neutral.sum(0) >= 3) & (neutral.mean(0) >= 0.08)
+    for ti, (S, F, rng, C, elig, m, avail, mid_r) in pre.items():
+        tr, g, key = tracks[ti], tgroup[ti], tkey[ti]
+        dead = dead_of.get(key)
+
+        def attempt(el):
+            rd = _read_bits(m, avail, el, min_votes, dead)
+            if rd == "weak":
+                return "weak", None
+            bits = rd["bits"]
+            if bits.sum() % 2:
+                return "parity", rd
+            v = 0
+            for b in bits[:B]:
+                v = (v << 1) | int(b)
+            gi = (v - 1) * G + g
+            if v < 1 or gi >= n or gi % G != g or (1 << B) <= v:      # id must map to an LED of this group
+                return "range", rd
+            err, L1, L0, dev, finv = verify(S, F, v, el, mid_r, C)
+            good = el & (err <= GOOD_REPEAT)
+            rd = dict(rd, v=v, gi=gi, err=err, good=good, L1=L1, L0=L0, dev=dev, finv=finv)
+            return "ok", rd
+
+        st_, rd = attempt(elig)
+        used_rescue = False
+        if st_ == "weak" and slip_rescue and elig.sum() > min_votes:
+            res = []
+            for r in np.nonzero(elig)[0]:
+                el = elig.copy()
+                el[r] = False
+                s2, d2 = attempt(el)
+                if s2 == "ok" and d2["good"].sum() >= min_votes and not (elig & (d2["err"] <= GOOD_REPEAT))[r]:
+                    res.append(d2)
+            if res and len({d["v"] for d in res}) == 1:
+                st_, rd, used_rescue = "ok", res[0], True
+        if st_ != "ok":
+            stats[st_] += 1
+            status[ti] = st_
             continue
-        mag = np.abs(dbar)
-        if mag.mean() < 0.4 or mag.min() < 0.12:
-            stats["weak"] += 1
-            status[ti] = "weak"
+        good = rd["good"]
+        if good.sum() < min_votes:
+            stats["inconsistent"] += 1
+            status[ti] = "inconsistent"
             continue
-        # per-bit vote across the repeats: a bit seen with the opposite sign in a minority of repeats is a
-        # dropped / late symbol, not a different code; ambiguous pairs (|d| < 0.25) abstain
-        dec = np.abs(dpairs) >= 0.25
-        dec_n = dec.sum(0)
-        agree_n = (dec & ((dpairs > 0) == (bits[None] > 0))).sum(0)
-        if (dec_n < 1).any() or (agree_n / np.maximum(dec_n, 1)).min() < 0.6:
-            stats["weak"] += 1
-            status[ti] = "weak"
+        bad_elig = elig & ~good
+        if bad_elig.any() and not (slip_rescue or used_rescue):
+            stats["inconsistent"] += 1                          # a repeat with steps / drift: disc slipped
+            status[ti] = "inconsistent"
             continue
-        agree_b = agree_n / np.maximum(dec_n, 1)
-        v = 0
-        for b in bits[:B]:
-            v = (v << 1) | int(b)
-        gi = (v - 1) * G + g                       # id inside the group -> global index
-        if v < 1 or gi >= n:
-            stats["range"] += 1
-            status[ti] = "range"
+        gl1 = rd["L1"][good]
+        if np.isfinite(gl1).all() and gl1.min() > 0 and (gl1.max() - rd["L0"][good].min()) > 0 and \
+                (gl1.max() - rd["L0"][good].mean()) / max(1e-6, gl1.min() - rd["L0"][good].mean()) > MAX_LEVEL_RATIO:
+            stats["inconsistent"] += 1                          # level drift beyond blinking
+            status[ti] = "inconsistent"
             continue
-        conf = float(mag.mean() * (0.5 + 0.5 * float(agree_b.mean() * dec_n.mean() / R)) * min(1.0, W / max(1, R - 1)))
-        row = {"x": float(tr["x"]), "y": float(tr["y"]), "peak": rng, "confidence": conf, "track": ti}
-        old = cands.get(gi)
-        if old is not None:
-            stats["dup"] += 1
-            if (old["confidence"], old["peak"]) >= (conf, rng):
-                status[ti] = "dup"
-                continue
-            status[old["track"]] = "dup"
-        status[ti] = "ok"
-        cands[gi] = row
+        # confidence 0..1: bit margins, repeat agreement, valid weight, contrast, good repeats
+        marg = min(1.0, 0.5 * float(rd["margin"].mean()) + 0.5 * float(rd["margin"].min()))
+        agree = float(rd["agree"].mean())
+        gmask = good[:, None] & rd["finv"]
+        wfrac = float(F[gmask].mean()) if gmask.any() else 0.0
+        sig = max(0.5, 1.4826 * float(np.median(np.abs(rd["dev"][gmask])))) if gmask.any() else 99.0
+        cq = float(np.clip(C / sig / 8.0, 0, 1))
+        gf = float(good.sum()) / R
+        conf = marg * (0.4 + 0.6 * agree) * (0.5 + 0.5 * wfrac) * (0.4 + 0.6 * cq) * (0.4 + 0.6 * gf)
+        if bad_elig.any():
+            conf *= 0.7
+        allc.append({"gi": rd["gi"], "x": float(tr["x"]), "y": float(tr["y"]), "peak": float(rng),
+                     "confidence": float(conf), "track": ti, "key": key, "margin": marg, "agree": agree,
+                     "valid_frac": wfrac, "contrast": C, "good_repeats": int(good.sum())})
+
+    # ---- spatial sanity: duplicates of one ID, and different IDs claiming one spot from different passes
+    scale = max(float(frame_w or 0), float(frame_h or 0), 1.0) / 1920.0 if (frame_w or frame_h) else 1.0
+    dup_px, spot_px = DUP_PX * max(0.25, scale), SAME_SPOT_PX * max(0.25, scale)
+    dead = set()
+    byid = collections.defaultdict(list)
+    for c in allc:
+        byid[c["gi"]].append(c)
+    for gi, lst in byid.items():
+        if len(lst) < 2:
+            continue
+        stats["dup"] += len(lst) - 1
+        far = any(math.hypot(a["x"] - b["x"], a["y"] - b["y"]) > dup_px for a in lst for b in lst if a is not b)
+        if far:
+            stats["dup_conflict"] += len(lst)
+            for c in lst:
+                dead.add(c["track"])
+                status[c["track"]] = "dup_conflict"
+            continue
+        best = max(lst, key=lambda c: (c["confidence"], c["peak"]))
+        for c in lst:
+            if c is not best:
+                dead.add(c["track"])
+                status[c["track"]] = "dup"
+    alive = [c for c in allc if c["track"] not in dead]
+    for i, a in enumerate(alive):
+        for b in alive[i + 1:]:
+            if a["gi"] != b["gi"] and a["key"] != b["key"] and a["gi"] % G == b["gi"] % G and \
+                    math.hypot(a["x"] - b["x"], a["y"] - b["y"]) <= spot_px:
+                for c in (a, b):
+                    if c["track"] not in dead:
+                        dead.add(c["track"])
+                        stats["dup_conflict"] += 1
+                        status[c["track"]] = "dup_conflict"
+    for c in allc:
+        if c["track"] not in dead:
+            cands[c["gi"]] = c
 
     rows = []
     for gi in sorted(cands):
@@ -421,7 +740,10 @@ def decode_tracks(tracks, schedule, clock_offset_ms=0.0, frame_w=None, frame_h=N
         node, idx = _global_to_node(schedule, gi)
         rows.append({"node": node, "index": idx, "x": c["x"], "y": c["y"],
                      "peak": c["peak"], "width": frame_w, "height": frame_h,
-                     "confidence": c["confidence"], "track": c["track"], "global": gi})
+                     "confidence": c["confidence"], "track": c["track"], "global": gi,
+                     "margin": c["margin"], "agree": c["agree"], "valid_frac": c["valid_frac"],
+                     "good_repeats": c["good_repeats"]})
+        status[c["track"]] = "ok"
     stats["low_conf"] = 0
     kept = []
     for r in rows:
@@ -436,8 +758,67 @@ def decode_tracks(tracks, schedule, clock_offset_ms=0.0, frame_w=None, frame_h=N
                     sync_found=len(tracks) - stats["no_signal"] - stats["no_sync"],
                     parity_fail=stats["parity"], dup_drops=stats["dup"],
                     low_contrast_drops=stats["no_signal"], groups=per_group,
+                    wrong_id=stats["dup_conflict"] + stats["inconsistent"],
                     refine_ms_groups=[round(v, 1) for v in refine_g], track_status=status)
     return kept
+
+
+def apply_gyro_weights(tracks, group_info, base_ms=None):
+    """Copy of `tracks` whose samples carry w = 0.5 at the frames listed in group_info[g].gyro_only_t_ms
+    (frames registered from the gyro pose only).  The listed times are phone-clock ms, the sample times of a
+    compacted upload are relative to an unknown base: the shift that lines the list up with the samples is
+    found from the group's first track (0 when they already agree); a frame matches within half a frame
+    period.  Samples that already carry a weight keep the smaller one.  Tracks / groups without a list pass
+    through unchanged.  base_ms (optional, payload["t_base_ms"]): the exact base the sample times were reduced
+    by (list time - base_ms = sample time); without it the shift is inferred, which is ambiguous only for
+    a perfectly periodic list."""
+    gi = group_info if isinstance(group_info, list) else []
+    lists = {}
+    for g, d in enumerate(gi):
+        if isinstance(d, dict) and d.get("gyro_only_t_ms"):
+            try:
+                lists[g] = np.sort(np.asarray(d["gyro_only_t_ms"], float))
+            except (TypeError, ValueError):
+                pass
+    if not lists:
+        return tracks
+    shift, out = {}, []
+    for tr in tracks:
+        try:
+            g = int(tr.get("group", 0) or 0)
+        except (TypeError, ValueError):
+            g = -1
+        gt = lists.get(g)
+        if gt is None or not len(gt):
+            out.append(tr)
+            continue
+        ts, vs, ws = parse_samples(tr.get("samples"))
+        if len(ts) < 3:
+            out.append(tr)
+            continue
+        half = 0.5 * float(np.median(np.diff(ts)))
+        if g not in shift and base_ms is not None:
+            shift[g] = float(base_ms)
+        if g not in shift:                                           # base between the two time axes
+            best, bn = 0.0, None
+            for c in np.concatenate([[0.0], gt[0] - ts]):
+                j = np.searchsorted(ts, gt - c)
+                near = np.minimum(np.abs(ts[np.clip(j, 0, len(ts) - 1)] - (gt - c)),
+                                  np.abs(ts[np.clip(j - 1, 0, len(ts) - 1)] - (gt - c)))
+                cost = float(np.minimum(near, half).mean())          # frame stamps jitter: only the true shift hits them
+                if bn is None or cost < bn - 1e-9:                   # ties: the first candidate (0, then the earliest samples)
+                    best, bn = float(c), cost
+            shift[g] = best
+        q = gt - shift[g]
+        j = np.searchsorted(ts, q)
+        hit = np.zeros(len(ts), bool)
+        for jj in (j - 1, j):
+            jj = np.clip(jj, 0, len(ts) - 1)
+            ok = np.abs(ts[jj] - q) <= half
+            hit[jj[ok]] = True
+        ws = np.where(hit, np.minimum(ws, 0.5), ws)
+        out.append(dict(tr, samples=np.column_stack([ts, vs, ws]).tolist()))
+    return out
 
 
 def window_schedule(schedule, tracks, clock_offset_ms=0.0, max_repeats=2):
@@ -536,12 +917,33 @@ def _debug_tracks(tracks, status, track_index):
                     "index": track_index.get(i), "samples": t.get("samples") or []})
     stride = 1
     while True:
-        thin = [dict(o, samples=[[int(round(a)), int(round(b))] for a, b in o["samples"][::stride]])
+        thin = [dict(o, samples=[[int(round(s[0])), int(round(s[1]))] + ([round(float(s[2]), 2)] if len(s) > 2 and s[2] != 1 else [])
+                                 for s in o["samples"][::stride]])
                 for o in out]
         size = sum(len(json.dumps(o, separators=(",", ":"))) for o in thin)
         if size < 0.8 * DEBUG_MAX_BYTES or stride >= 64:
             return thin, stride
         stride += 1 if stride < 4 else stride // 2
+
+
+def _debug_motion(motion, max_bytes):
+    """Per-frame motion [{group, replay, used, fields, frames:[[t_ms, dx, dy, valid]]}] for the debug file,
+    thinned (keeping every invalid frame) when it would exceed max_bytes."""
+    if not isinstance(motion, list):
+        return None
+    out = []
+    for m in motion:
+        if not isinstance(m, dict):
+            continue
+        fr = [f for f in (m.get("frames") or []) if isinstance(f, (list, tuple)) and len(f) >= 4]
+        out.append({"group": m.get("group"), "replay": bool(m.get("replay")), "used": bool(m.get("used")),
+                    "fields": m.get("fields"), "frames": fr})
+    stride = 1
+    while sum(len(json.dumps(m["frames"], separators=(",", ":"))) for m in out) > max_bytes and stride < 16:
+        stride += 1
+        for m in out:
+            m["frames"] = [f for i, f in enumerate(m["frames"]) if i % stride == 0 or not f[3]]
+    return out
 
 
 class BlinkSession:
@@ -553,10 +955,21 @@ class BlinkSession:
         self.view = None
         self.closed = False
         self.pending = None          # decoded rows not saved (too few found), for "keep anyway"
+        self.session_id = uuid.uuid4().hex[:12]
 
     def start(self, view):
         self.view = view
-        return self.player.start()
+        sched = self.player.start()
+        sched["session_id"] = self.session_id
+        return sched
+
+    def replay(self, group, session=None):
+        """Play group `group`'s slot again (shaken phone).  `session` (optional) must match session_id."""
+        if session is not None and str(session) != self.session_id:
+            raise KeyError("unknown session")
+        if self.closed:
+            raise RuntimeError("scan already finished")
+        return self.player.replay_group(group)
 
     def finish(self, payload, capture_dir, images=None, min_frac=MIN_SAVE_FRAC, keep=False):
         """payload: {view, tracks, frame_w, frame_h, clock_offset_ms, group_info?, client?}.
@@ -570,8 +983,19 @@ class BlinkSession:
         self.player.stop()
         info = {}
         tracks = payload.get("tracks") or []
-        sch = self.player.schedule
-        rows = decode_tracks(tracks, sch, payload.get("clock_offset_ms", 0.0), fw, fh, info=info)
+        sch = dict(self.player.schedule)
+        ov = {}
+        for k, v in (payload.get("group_t0_ms") or {}).items():       # replayed groups: their own start time
+            try:
+                g = int(k)
+                if 0 <= g < sch.get("groups", 1):
+                    ov[g] = float(v)
+            except (TypeError, ValueError):
+                pass
+        if ov:
+            sch["group_t0_override"] = ov
+        rows = decode_tracks(apply_gyro_weights(tracks, payload.get("group_info"), payload.get("t_base_ms")), sch,
+                             payload.get("clock_offset_ms", 0.0), fw, fh, info=info)
         total = self.player.n
         out = Path(capture_dir)
         out.mkdir(parents=True, exist_ok=True)
@@ -624,7 +1048,10 @@ class BlinkSession:
                  "frame_w": fw, "frame_h": fh,
                  "clock_offset_ms": payload.get("clock_offset_ms", 0.0),
                  "schedule": sch, "total_ms": total_ms(sch), "groups": groups, "decode": dec,
-                 "client": payload.get("client"), "sample_stride": stride, "tracks": thin}
+                 "client": payload.get("client"), "sample_stride": stride, "tracks": thin,
+                 "replay_count": int(payload.get("replay_count") or 0), "replays": payload.get("replays") or [],
+                 "registration_ms": payload.get("registration_ms"),
+                 "motion": _debug_motion(payload.get("motion"), 0.15 * DEBUG_MAX_BYTES)}
         dbg = out / f"blink_{view}_debug.json"
         try:
             dbg.write_text(json.dumps(debug, separators=(",", ":"), default=float))

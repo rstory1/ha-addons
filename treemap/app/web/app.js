@@ -673,6 +673,55 @@ function stopCamera() {
 }
 $("btnCam").onclick = () => { camFailed = false; startCamera(); };
 
+
+/* ---- hand-held motion: gyro permission + steadiness indicator ---- */
+let gyroP = null;
+function gyroBegin() {          // call synchronously inside the tap handler (iOS needs the user gesture)
+  gyroP = null; $("gyroNote").hidden = true;
+  const G = window.Gyro;
+  if (!G || typeof G.start !== "function") return;
+  try { gyroP = Promise.resolve(G.start()).then((r) => !(r === false || (r && (r.ok === false || r.error))), () => false); }
+  catch (e) { gyroP = Promise.resolve(false); }
+  gyroP = gyroP.then((ok) => { if (!ok) $("gyroNote").hidden = false; return ok; });
+}
+async function gyroLens() {     // once the camera is open: tell Gyro the lens + frame size
+  const G = window.Gyro;
+  if (!gyroP || !G || typeof G.setLens !== "function") return;
+  try {
+    if (!(await gyroP)) return;
+    const cur = window.MapCam && window.MapCam.current ? window.MapCam.current() : null, v = $("camVideo");
+    const w = (cur && cur.width) || v.videoWidth, h = (cur && cur.height) || v.videoHeight;
+    G.setLens((cur && cur.kind) || "wide", w, h, (v.videoHeight || h) > (v.videoWidth || w));
+  } catch (e) { /* never block the scan */ }
+}
+const STEADY = { green: ["Steady", "good"], amber: ["A bit shaky", "mid"], red: ["Too shaky", "bad"] };
+function steadyUpdate(p) {
+  const box = $("steadyBox"), ban = $("replayBanner");
+  if (!p || !STEADY[p.steady]) { if (!p || p.replaying_group == null) box.hidden = true; }
+  if (p && STEADY[p.steady]) {
+    const [label, cls] = STEADY[p.steady];
+    box.hidden = false; box.dataset.s = cls;
+    $("steadyLabel").textContent = label;
+    $("steadyDrift").textContent = p.drift_px != null && isFinite(p.drift_px) ? `${(+p.drift_px).toFixed(1)} px` : "";
+    $("steadyGyro").style.display = p.gyro ? "" : "none";
+  }
+  if (p && "replaying_group" in p) {
+    const g = p.replaying_group;
+    ban.hidden = g == null; if (g != null) ban.textContent = `Hold steadier — redoing group ${+g + 1}`;
+  }
+}
+function steadyReset() { $("steadyBox").hidden = true; $("replayBanner").hidden = true; }
+function scanSummary(r, fin) {
+  const i = (fin && fin.info) || r.info || {}, d = r.debug || r.summary || {};
+  const rej = (d.rejected != null ? d.rejected : (i.low_conf || 0) + (i.wrong_id || 0));
+  const redo = d.replays != null ? d.replays : (i.replays != null ? i.replays : r.replays) || 0;
+  if (!rej && !redo) return "";
+  const parts = [`Found ${r.found}`];
+  if (rej) parts.push(`${rej} rejected as unsure`);
+  if (redo) parts.push(`${redo} group${redo === 1 ? "" : "s"} redone`);
+  return parts.join(" · ");
+}
+
 function setScanUi(busy) {
   scanning = busy;
   $("btnScan").disabled = busy; $("btnStop").disabled = !busy; $("btnCam").disabled = busy;
@@ -681,6 +730,7 @@ function setScanUi(busy) {
 }
 function nextView() { return VIEWS.find((v) => !(ST && ST.views[v] && ST.views[v].exists) && v !== wiz.view); }
 $("btnScan").onclick = async () => {
+  if (wiz.mode === "blink") gyroBegin();
   const v = wiz.view, ex = ST && ST.views && ST.views[v] && ST.views[v].exists;
   if (ex && wiz.mode !== "blink" && !(await askConfirm("Overwrite capture?", `A '${v}' capture already exists. Scan it again?`, "Rescan", false))) return;
   if (ex && wiz.mode === "blink" && !(await askConfirm("Rescan?", `A '${v}' capture already exists. It is only replaced if the new scan finds at least 35% of the lights (one side usually shows about half).`, "Rescan", false))) return;
@@ -715,7 +765,7 @@ async function scanPhone(v) {
       } });
     $("progBar").style.width = "100%";
     $("progText").textContent = `Done in ${Math.round(r.ms / 1000)} s`;
-    $("scanResult").innerHTML = `Found ${r.found}/${r.total} <span class="${r.found / Math.max(1, r.total) > 0.6 ? "good" : "warn"}">${r.found / Math.max(1, r.total) > 0.6 ? "&#10003;" : "- low, try again"}</span>`;
+    $("scanResult").innerHTML = `Found ${r.found}/${r.total} <span class="${r.found / Math.max(1, r.total) >= 0.35 ? "good" : "warn"}">${r.found / Math.max(1, r.total) >= 0.35 ? "&#10003; (one side shows about half)" : "- low, try again"}</span>`;
     await pollStatus();
     const nx = nextView(); if (nx) { wiz.view = nx; renderViewPick(); saveWiz(); }
   } catch (e) {
@@ -728,18 +778,23 @@ const BLINK_PHASES = { sync: "Syncing clock...", pilot: "Finding the lights...",
 async function scanBlink(v, keep) {
   if (!window.isSecureContext) { toast("The phone camera needs the HTTPS address."); return; }
   if (!camOn) { camFailed = false; await startCamera(); if (!camOn) return; }
+  gyroLens();
+  let sess = null, fin = null;
   const wrap = {
-    start: (vw) => api("api/blinkmap/start", "POST", { view: vw }),
+    start: async (vw) => { const r = await api("api/blinkmap/start", "POST", { view: vw }); sess = r.session_id || r.session || null; return r; },
     time: () => api("api/blinkmap/time"),
-    finish: (p) => api("api/blinkmap/finish", "POST", p),
+    replay: (a) => api("api/blinkmap/replay", "POST", { session: sess, group: a && typeof a === "object" ? a.group : a }),
+    finish: async (p) => { fin = await api("api/blinkmap/finish", "POST", Object.assign({}, p, { session: p.session || sess })); return fin; },
     cancel: () => api("api/blinkmap/cancel", "POST"),
   };
+  steadyReset();
   abortCtl = new AbortController(); setScanUi(true);
   const ov = $("camOverlay"); ov.getContext("2d").clearRect(0, 0, ov.width, ov.height);
   $("progBar").style.width = "0%"; $("progText").textContent = "Starting...";
   try {
     const r = await window.BlinkCam.run({ view: v, api: wrap, video: $("camVideo"), overlayCanvas: ov, signal: abortCtl.signal, keep: !!keep,
       onProgress: (p) => {
+        steadyUpdate(p);
         if (p.phase === "note") { toast(p.note); return; }
         $("progBar").style.width = (100 * (p.phase === "sync" ? 0 : p.phase === "done" || p.phase === "upload" ? 1 : (p.frac || 0))).toFixed(1) + "%";
         const grp = p.groups > 1 && p.group != null ? ` (group ${p.group + 1}/${p.groups})` : "";
@@ -758,16 +813,18 @@ async function scanBlink(v, keep) {
         await pollStatus(); renderViewPick();
       });
     } else {
-      const ok = r.found / Math.max(1, r.total) > 0.6;
+      const ok = r.found / Math.max(1, r.total) >= 0.35;
       $("scanResult").innerHTML = `Found ${r.found}/${r.total} <span class="${ok ? "good" : "warn"}">${ok ? "&#10003;" : "- low, try again"}</span>`;
       const nx = nextView(); if (nx) { wiz.view = nx; renderViewPick(); saveWiz(); }
     }
-    if (r.notes && r.notes.length) $("scanResult").insertAdjacentHTML("beforeend", `<div class="muted">${esc(r.notes.join(" "))}</div>`);
+    const sm = scanSummary(r, fin);
+    if (sm) $("scanResult").insertAdjacentHTML("beforeend", `<div class="muted" id="scanSummary">${esc(sm)}</div>`);
+    if (r.notes && r.notes.length) $("scanResult").insertAdjacentHTML("beforeend", `<div class="muted">${esc(r.notes.filter((n) => !/^Hold steadier/.test(n)).join(" "))}</div>`);
     await pollStatus();
   } catch (e) {
     if (e && e.name === "AbortError") { $("progText").textContent = "Stopped"; }
     else { $("progText").textContent = "Scan failed"; toast(friendly(e), "err"); }
-  } finally { abortCtl = null; setScanUi(false); renderViewPick(); }
+  } finally { abortCtl = null; steadyReset(); setScanUi(false); renderViewPick(); }
 }
 
 /* capture check (Claude vision) */

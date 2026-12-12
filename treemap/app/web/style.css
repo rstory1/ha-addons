@@ -229,3 +229,9 @@ button.tplbtn small{white-space:normal}
 .lensbox select{max-width:60vw}
 .lensbox .hint{flex-basis:100%;margin:0}
 .scanactions{display:flex;gap:8px;margin-top:6px}
+
+.steady{position:absolute;left:8px;top:8px;display:flex;align-items:center;gap:6px;padding:4px 10px;border-radius:99px;background:rgba(0,0,0,.65);font-size:13px;color:#fff;z-index:2}
+.steady .sdot{width:10px;height:10px;border-radius:50%;background:#6ee7a0}
+.steady[data-s=mid] .sdot{background:#ffd866}.steady[data-s=bad] .sdot{background:#ff6b6b}
+.steady .muted{color:#cfd8d2;font-size:12px}.steady svg{color:#9be9a8}
+.replaybanner{position:absolute;left:0;right:0;bottom:0;padding:8px 10px;text-align:center;font-weight:600;font-size:14px;background:rgba(150,70,0,.88);color:#fff;z-index:2}

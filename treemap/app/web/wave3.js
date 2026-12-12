@@ -215,9 +215,11 @@
   const walkMsg = (m, cls) => { $("walkMsg").textContent = m; $("walkMsg").className = "muted slot " + (cls || ""); };
   const heading = () => (performance.now() - W.headingT < 1500 ? W.heading : null);
   async function walkStart() {
+    gyroBegin();
     if (!window.isSecureContext) { toast("The phone camera needs the HTTPS address."); return; }
     try { await walkOrientation(); } catch (e) { toast(e.message, "err"); return; }
     if (!camOn) { camFailed = false; await startCamera(); if (!camOn) return; }
+    gyroLens(); steadyReset();
     await new Promise((r) => setTimeout(r, 250));
     if (heading() == null) {
       walkMsg("No compass reading yet - move the phone a little. (Needs a phone with a compass.)", "warn");
@@ -237,7 +239,9 @@
     let res = null, err = null;
     try {
       res = await window.WalkCam.run({ video: $("camVideo"), api: wrap, getHeading: heading, signal: abortCtl.signal, overlayCanvas: $("camOverlay"),
+        onProgress: steadyUpdate,
         onStatus: (s) => {
+          steadyUpdate(s);
           if (s.phase === "running") $("progText").textContent = `Reading the lights in ${(s.period_ms / 1000).toFixed(1)} s windows`;
           if (s.phase === "window" && !s.ok) walkMsg(s.reason === "moving - hold still" ? "Moving too fast - pause a moment." : "Skipped a window: " + s.reason, "warn");
           if (s.phase === "window" && s.ok) walkMsg(`Read ${s.decoded}/${s.total} lights at ${Math.round(s.heading)}°.`);
@@ -248,7 +252,7 @@
           renderWalkRing();
         } });
     } catch (e) { err = e; }
-    clearInterval(ticker);
+    clearInterval(ticker); steadyReset();
     walking = false; abortCtl = null; setScanUi(false);
     $("btnWalkFinish").hidden = true; $("btnWalk").hidden = false;
     if (W.finishing) { await walkFinish(); }

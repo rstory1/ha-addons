@@ -1598,6 +1598,22 @@ class Controller:
         self.stop()
         return res
 
+    def blinkmap_replay(self, session, group):
+        """Play one group's slot of the running blink scan again (the phone was shaken during it)."""
+        slot = self._blink_slot("blink")
+        try:
+            group = int(group)
+        except (TypeError, ValueError):
+            raise ApiError(400, "group must be an integer")
+        try:
+            return slot["session"].replay(group, session)
+        except KeyError:
+            raise ApiError(404, "No such mapping session (it may have timed out).")
+        except ValueError as e:
+            raise ApiError(400, str(e))
+        except RuntimeError as e:
+            raise ApiError(409, str(e))
+
     def blinkmap_keep(self, view):
         """Save the rows of the last blink scan of `view` that was not saved (too few found)."""
         if view not in VIEWS:
@@ -2497,6 +2513,10 @@ def create_app(config_path=None, captures_dir=None, coords_path=None, background
     @app.post("/api/blinkmap/start")
     def blinkmap_start(body: dict = Body(...)):
         return ctl.blinkmap_start(body.get("view"), body.get("groups"), body.get("symbol_ms"))
+
+    @app.post("/api/blinkmap/replay")
+    def blinkmap_replay(body: dict = Body(...)):
+        return ctl.blinkmap_replay(body.get("session"), body.get("group"))
 
     @app.post("/api/blinkmap/keep")
     def blinkmap_keep(body: dict = Body(...)):

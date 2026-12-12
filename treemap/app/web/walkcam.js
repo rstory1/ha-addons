@@ -13,7 +13,7 @@
 (function (root) {
   'use strict';
 
-  var DET_W = 640, DISC_R = 2, PAD_MS = 250;
+  var DET_W = 640, DISC_R = 2, PAD_MS = 250, WALK_DRIFT = 0.4;   // walking: the picture legitimately drifts, only fast shake counts
 
   function circMean(degs) {
     var s = 0, c = 0;
@@ -54,9 +54,32 @@
       return t0Phone + Math.max(0, Math.ceil((tNow + PAD_MS + 100 - t0Phone) / period)) * period;
     }
 
+    var rw = Math.min(288, w), rh = Math.round(h * rw / w);
     async function processWindow(win) {
       var act = B.newActivity(w, h), i, k;
-      for (i = 0; i < win.frames.length; i++) B.addFrame(act, win.frames[i].g);
+      // hand-held motion: register every frame of the window against its first frame (small high-passed copy),
+      // keep the activity map and the sample discs on the same blinkers; shaken frames are dropped
+      var mo = null, mms = null, ok = null, nBad = 0;
+      if (o.motion !== false && win.frames.length > 2) {
+        var reg = B.makeRegistrar(rw, rh), small = new Uint8Array(rw * rh);
+        reg.setRef(B.downscaleGray(win.frames[0].g, w, h, rw, rh, small));
+        mo = B.makeMotion(reg, w, h);
+        mms = []; ok = [];
+        for (i = 0; i < win.frames.length; i++) {
+          var mm = mo.update(B.downscaleGray(win.frames[i].g, w, h, rw, rh, small));
+          var good = mo.judge(mm, null, WALK_DRIFT);
+          mms.push(mm); ok.push(good); if (!good) nBad++;
+          if ((i & 15) === 15) await sleep(0);
+        }
+        if (nBad > B.BAD_FRAC * win.frames.length) {
+          dropped++; status({ phase: 'window', ok: false, reason: 'moving - hold still', invalid: nBad });
+          return;
+        }
+      }
+      for (i = 0; i < win.frames.length; i++) {
+        if (!mo) B.addFrame(act, win.frames[i].g);
+        else if (ok[i]) B.addFrameWarp(act, win.frames[i].g, mms[i].dx, mms[i].dy, mms[i].a, mms[i].b, 1);
+      }
       var found = B.findCandidates(B.activityImage(act), w, h, { maxCands: maxCands });
       var cands = found.cands;
       if (cands.length < 20) { dropped++; status({ phase: 'window', ok: false, reason: 'few lights seen (' + cands.length + ')' }); return; }
@@ -66,7 +89,16 @@
       });
       var base = Math.floor(win.frames[0].t);
       for (i = 0; i < win.frames.length; i++) {
-        B.sampleDiscs(win.frames[i].g, discs, buf);
+        if (mo && !ok[i]) continue;                         // shaken frame: a gap, the decoder votes across the repeats
+        var dsc = discs;
+        if (mo && !mms[i].unknown) {
+          var mmi = mms[i];
+          dsc = B.discIndexes(cands.map(function (c) {
+            var d = mo.at(mmi, (c.x + 0.5) / scale - 0.5, (c.y + 0.5) / scale - 0.5);
+            return { x: c.x + d[0] * scale, y: c.y + d[1] * scale };
+          }), w, h, DISC_R);
+        }
+        B.sampleDiscs(win.frames[i].g, dsc, buf);
         var tr = Math.round(win.frames[i].t - base);
         for (k = 0; k < tracks.length; k++) tracks[k].samples.push([tr, Math.round(buf[k])]);
         if ((i & 15) === 15) await sleep(0);                 // keep the UI responsive

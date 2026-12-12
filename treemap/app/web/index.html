@@ -180,7 +180,10 @@
           <video id="camVideo" playsinline muted autoplay></video>
           <canvas id="camOverlay"></canvas>
           <div id="camMsg" class="vidmsg">Camera is off</div>
+          <div id="steadyBox" class="steady" hidden aria-live="polite"><i class="sdot"></i><b id="steadyLabel"></b><span id="steadyDrift" class="muted"></span><svg id="steadyGyro" style="display:none" viewBox="0 0 24 24" width="16" height="16" aria-label="Motion sensors on"><title>Motion sensors on</title><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><ellipse cx="12" cy="12" rx="10" ry="4"/><ellipse cx="12" cy="12" rx="10" ry="4" transform="rotate(60 12 12)"/><ellipse cx="12" cy="12" rx="10" ry="4" transform="rotate(120 12 12)"/></g></svg></div>
+          <div id="replayBanner" class="replaybanner" hidden role="status"></div>
         </div>
+        <p id="gyroNote" class="muted warn" hidden>Motion sensors off — hold the phone extra steady or prop it up</p>
         <div id="lensBox" class="lensbox" hidden>
           <label>Lens <select id="lensSel"></select></label>
           <span id="camInfo" class="muted"></span>
@@ -407,6 +410,7 @@
 <script src="static/dev_mock.js"></script>
 <script src="static/tree3d.js"></script>
 <script src="static/mapcam.js"></script>
+<script src="static/gyro.js"></script>
 <script src="static/blinkcam.js"></script>
 <script src="static/walkcam.js"></script>
 <script src="static/app.js"></script>
