@@ -123,6 +123,28 @@ def _global_to_node(schedule, g):
     raise IndexError(g)
 
 
+# ---------------------------------------------------------------- send-log registry
+SEND_LOG_KEEP = 5                    # sessions whose send log stays available (recordings.finish fetches it)
+LOOP_LOG_CAP = 60000                 # loop-mode (walk-around) frames logged per player
+_SESSIONS = collections.OrderedDict()   # session_id -> BlinkSession, newest last
+_SESSIONS_LOCK = threading.Lock()
+
+
+def register_session(session):
+    with _SESSIONS_LOCK:
+        _SESSIONS.pop(session.session_id, None)
+        _SESSIONS[session.session_id] = session
+        while len(_SESSIONS) > SEND_LOG_KEEP:
+            _SESSIONS.popitem(last=False)
+
+
+def get_send_log(session_id):
+    """send_log() dict of a recent session (last SEND_LOG_KEEP), or None."""
+    with _SESSIONS_LOCK:
+        s = _SESSIONS.get(str(session_id))
+    return s.send_log() if s is not None else None
+
+
 # ---------------------------------------------------------------- player
 class BlinkPlayer:
     """Plays pilot + `repeats` x code on all nodes with perf_counter scheduling."""
@@ -160,6 +182,11 @@ class BlinkPlayer:
         self.total_symbols = self.groups * self.schedule["slot_symbols"]
         if self.loop:
             self.schedule["loop"] = True
+        # send log: preallocated rows [epoch_ms, k, err_ms, replay_no]; k = global symbol index, -1 = all-off
+        cap = (LOOP_LOG_CAP if self.loop else self.total_symbols) + 4
+        self._log = np.zeros((cap, 4), np.float64)
+        self._log_n = 0
+        self._log_cap = cap
 
     # -- symbol -> frame
     def _on_vector(self, k):
@@ -179,6 +206,51 @@ class BlinkPlayer:
         else:
             on[g::G] = self.book[:cnt, (w - self.pilot_symbols) % P]
         return on
+
+    def _rec(self, k, err_ms, replay=0):
+        """Log one sent frame (called right after the UDP send; no allocation, no I/O)."""
+        n = self._log_n
+        if n < self._log_cap:
+            row = self._log[n]
+            row[0] = time.time() * 1000.0
+            row[1] = k
+            row[2] = err_ms
+            row[3] = replay
+            self._log_n = n + 1
+
+    def send_log(self):
+        """{session fields, frames: [[epoch_ms, group, slot_symbol_index, repeat, kind], ...], jitter_ms}.
+        slot_symbol_index counts symbols inside the group's slot (pilot first); repeat is the code repeat
+        (0-based; -1 for pilot/off); kind is pilot|code|off (off: group/slot index/repeat are -1).
+        replays[i] frames carry a 6th element: the replay number (0 = first pass)."""
+        n = self._log_n
+        rows = self._log[:n].tolist()
+        slot, pil, P, G = self.schedule["slot_symbols"], self.pilot_symbols, self.schedule["symbols_per_repeat"], self.groups
+        frames, errs = [], []
+        for t, k, err, rp in rows:
+            k = int(k)
+            if k < 0:
+                fr = [t, -1, -1, -1, "off"]
+            else:
+                g, w = (0, k) if (G == 1) else divmod(k, slot)
+                if w < pil:
+                    fr = [t, g, w, -1, "pilot"]
+                else:
+                    fr = [t, g, w, (w - pil) // P, "code"]
+                errs.append(err)
+            if rp:
+                fr.append(int(rp))
+            frames.append(fr)
+        if errs:
+            a = np.asarray(errs)
+            jit = {"n": len(errs), "mean": float(a.mean()), "max": float(a.max()), "min": float(a.min()),
+                   "p95": float(np.percentile(a, 95)), "std": float(a.std())}
+        else:
+            jit = {"n": 0, "mean": 0.0, "max": 0.0, "min": 0.0, "p95": 0.0, "std": 0.0}
+        return {"symbol_ms": self.symbol_ms, "groups": G, "pilot_symbols": pil, "repeats": self.repeats,
+                "loop": self.loop, "schedule": dict(self.schedule), "replays": list(self.replays),
+                "frames": frames, "jitter_ms": jit, "truncated": n >= self._log_cap,
+                "columns": ["epoch_ms", "group", "slot_symbol_index", "repeat", "kind"]}
 
     def _send(self, on):
         L = self.lighter
@@ -209,6 +281,7 @@ class BlinkPlayer:
         try:
             sym = self.symbol_ms / 1000.0
             self.lighter.all_off()
+            self._rec(-1, 0.0)
             pc0 = self._pc0
             ks = itertools.count() if self.loop else range(self.total_symbols)
             for k in ks:
@@ -216,32 +289,39 @@ class BlinkPlayer:
                 if self._stop.is_set():
                     break
                 self._send(self._on_vector(k))
-                self._errors.append((time.perf_counter() - (pc0 + k * sym)) * 1000)
+                err = (time.perf_counter() - (pc0 + k * sym)) * 1000
+                self._rec(k, err)
+                self._errors.append(err)
                 self._sym = k
             else:
                 self._wait_until(pc0 + self.total_symbols * sym)
             self.lighter.all_off()
+            self._rec(-1, 0.0)
             self._state = "stopped" if self._stop.is_set() else "done"
         except Exception as e:  # keep thread failure visible through status()
             self._error = str(e)
             self._state = "error"
 
-    def _run_slot(self, g, pc0):
+    def _run_slot(self, g, pc0, rp=1):
         """Play group g's slot (pilot + repeats of its code) once, starting at perf_counter pc0."""
         try:
             sym = self.symbol_ms / 1000.0
             slot = self.schedule["slot_symbols"]
             self.lighter.all_off()
+            self._rec(-1, 0.0, rp)
             for w in range(slot):
                 self._wait_until(pc0 + w * sym)
                 if self._stop.is_set():
                     break
                 self._send(self._on_vector(g * slot + w))
-                self._errors.append((time.perf_counter() - (pc0 + w * sym)) * 1000)
+                err = (time.perf_counter() - (pc0 + w * sym)) * 1000
+                self._rec(g * slot + w, err, rp)
+                self._errors.append(err)
                 self._sym = g * slot + w
             else:
                 self._wait_until(pc0 + slot * sym)
             self.lighter.all_off()
+            self._rec(-1, 0.0, rp)
             self._state = "stopped" if self._stop.is_set() else "done"
         except Exception as e:
             self._error = str(e)
@@ -276,7 +356,10 @@ class BlinkPlayer:
         self._pc0 = pc0
         self._replay_end = pc0 + self.schedule["slot_symbols"] * self.symbol_ms / 1000.0
         self._state = "running"
-        self._thread = threading.Thread(target=self._run_slot, args=(g, pc0), daemon=True)
+        extra = self.schedule["slot_symbols"] + 4          # grow the preallocated send log (thread not running now)
+        self._log = np.concatenate([self._log, np.zeros((extra, 4), np.float64)])
+        self._log_cap = len(self._log)
+        self._thread = threading.Thread(target=self._run_slot, args=(g, pc0, info["replay"]), daemon=True)
         self._thread.start()
         return info
 
@@ -957,8 +1040,15 @@ class BlinkSession:
         self.pending = None          # decoded rows not saved (too few found), for "keep anyway"
         self.session_id = uuid.uuid4().hex[:12]
 
+    def send_log(self):
+        d = self.player.send_log()
+        d["session_id"] = self.session_id
+        d["view"] = self.view
+        return d
+
     def start(self, view):
         self.view = view
+        register_session(self)
         sched = self.player.start()
         sched["session_id"] = self.session_id
         return sched

@@ -61,6 +61,22 @@
     "POST phonemap/start": () => ({ session_id: "mock" + (++sid), steps_total: 6, settle_ms: 150, leds_total: 300 }),
     "POST solve": () => ({ count: 300, views_used: ["front", "right"], nodes: [{ node: "A", leds: 150, seen_1plus: 140, seen_2plus: 120, interpolated: 10, never_seen: 0 }, { node: "B", leds: 150, seen_1plus: 138, seen_2plus: 118, interpolated: 12, never_seen: 0 }] }),
   };
+
+  /* recordings / test sets / offline decode mock */
+  const recs = [
+    { rec_id: "20261211-193012-front-a1b2", view: "front", mode: "blink", bytes: 84.2e6 | 0, created: "2026-12-11T19:30:12-06:00", done: true, pinned: false, testset_id: null, live_found: 162, offline_found: 188 },
+    { rec_id: "20261211-192200-front-c3d4", view: "front", mode: "classic", bytes: 61.5e6 | 0, created: "2026-12-11T19:22:00-06:00", done: true, pinned: true, testset_id: "ts_mock1", live_found: 241, offline_found: null },
+    { rec_id: "20261210-201500-right-e5f6", view: "right", mode: "blink", bytes: 79.9e6 | 0, created: "2026-12-10T20:15:00-06:00", done: true, pinned: false, testset_id: null, live_found: 118, offline_found: null },
+  ];
+  const testsets = [{ id: "ts_mock1", view: "front", notes: "porch, 6 ft", created: Date.now() / 1000 - 86400, status: "final", recordings: { blink: recs[0].rec_id, classic: recs[1].rec_id }, n_gt: 241,
+    scores: { live: { correct: 150, n_gt: 241, recall: 0.62, wrong: 3, rms_px: 2.4, per_group: {} } },
+    alignment: { dx: 1.5, dy: -0.5, method: "phase_corr" }, summary: { n_gt: 241, frame_w: 1080, frame_h: 1920, alignment: { dx: 1.5, dy: -0.5, method: "phase_corr" },
+      scores: { live: { correct: 150, n_gt: 241, recall: 0.62, wrong: 3, rms_px: 2.4, per_group: {} } } } },
+    { id: "ts_mock2", view: "right", notes: "", created: Date.now() / 1000 - 3600, status: "open", recordings: { blink: null, classic: null } }];
+  let offTick = 0;
+  routes["GET recordings"] = () => recs;
+  routes["GET testsets"] = () => ({ testsets });
+  routes["POST testsets"] = (b) => { const t = { id: "ts_new", view: b.view, notes: b.notes || "", created: Date.now() / 1000, status: "open", recordings: { blink: null, classic: null } }; testsets.push(t); return { testset_id: t.id, view: t.view }; };
   window.fetch = async function (url, opt) {
     const u = new URL(url, location.href), m = (opt && opt.method) || "GET", tail = u.pathname.replace(/^.*\/api\//, "");
     if (!/\/api\//.test(u.pathname)) return realFetch(url, opt);
@@ -72,6 +88,13 @@
     else if ((mm = /^POST playlists\/([^/]+)\/play$/.exec(key))) { state.playlist = { playlist_id: mm[1], index: 0, preset_id: "warm-twinkle", remaining_s: 100 }; out = state; }
     else if (key === "POST playlists/stop") { state.playlist = null; out = state; }
     else if ((mm = /^PUT schedules\/(.+)$/.exec(key))) { const s = schedules.find((x) => x.id === mm[1]); Object.assign(s, body); out = s; }
+    else if ((mm = /^GET testsets\/([^/]+)$/.exec(key))) { out = testsets.find((x) => x.id === mm[1]); if (!out) return new Response(JSON.stringify({ detail: "No such test set." }), { status: 404 }); }
+    else if ((mm = /^DELETE testsets\/([^/]+)$/.exec(key))) { const i = testsets.findIndex((x) => x.id === mm[1]); if (i >= 0) testsets.splice(i, 1); out = { ok: true }; }
+    else if ((mm = /^POST recordings\/([^/]+)\/pin$/.exec(key))) { const r = recs.find((x) => x.rec_id === mm[1]); if (r) r.pinned = !!body.pinned; out = { rec_id: mm[1], pinned: !!body.pinned }; }
+    else if ((mm = /^DELETE recordings\/([^/]+)$/.exec(key))) { const i = recs.findIndex((x) => x.rec_id === mm[1]); if (i >= 0) recs.splice(i, 1); out = { ok: true }; }
+    else if ((mm = /^GET offline\/([^/]+)\/status$/.exec(key))) { offTick = Math.min(offTick + 1, 100); out = offTick >= 4 ? { state: "done", progress: 1, found: 188 } : { state: "running", progress: offTick / 4, message: "decoding group " + offTick }; }
+    else if ((mm = /^POST offline\/([^/]+)\/run$/.exec(key))) { offTick = 0; const r = recs.find((x) => x.rec_id === mm[1]); if (r) r.offline_found = 188; out = { ok: true }; }
+    else if (/^POST offline\/[^/]+\/apply$/.test(key)) out = { ok: true, found: 188 };
     else if (/^(PUT|DELETE|POST) (presets|playlists|schedules)/.test(key)) out = {};
     else if (/^POST phonemap\/step$/.test(key)) { const n = body.n; out = n === 0 ? { step: 0, kind: "dark", leds: "all_off" } : n === 1 ? { step: 1, kind: "mask", leds: "all_on" } : { step: n, kind: "par", leds: [{ node: 0, index: n, color: [255, 0, 0] }, { node: 0, index: n + 50, color: [0, 255, 0] }, { node: 0, index: n + 100, color: [0, 0, 255] }] }; }
     else if (/^POST phonemap\/(finish|cancel)$/.test(key)) out = { ok: true, csv: "mock.csv", rows: 300 };

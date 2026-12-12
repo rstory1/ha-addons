@@ -1,6 +1,6 @@
 name: Tree Lights
 slug: treemap
-version: "0.3.3"
+version: "0.4.0"
 description: Camera-map a WLED Christmas tree and run effects / Claude scenes on it.
 url: https://github.com/rstory1/ha-addons
 arch:
@@ -14,6 +14,8 @@ ingress_port: 8642
 panel_icon: mdi:pine-tree
 panel_title: Tree
 host_network: true
+map:
+  - media:rw
 video: true
 homeassistant_api: true
 services:

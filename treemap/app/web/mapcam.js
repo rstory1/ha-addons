@@ -454,13 +454,19 @@
 
     var info = await api.start(o.view);
     var settle = info.settle_ms, total = info.steps_total, ledsTotal = info.leds_total || 0;
+    var rec = null, stepLog = [];
+    try { if (o.record !== false && root.ScanRecorder) rec = root.ScanRecorder.begin(video, { view: o.view, mode: 'classic', extra: o.recordMeta }); } catch (_) { rec = null; }
+    if (rec) rec.annotate({ session_id: info.session_id || null, schedule: { info: info, steps: stepLog } });
     var dark = null, mask = null, hull = null, prog = o.onProgress || function () {};
     try {
       var cur = await api.step(0), nextP, settleP = sleep(settle);
       for (var s = 0; s < total; s++) {
         aborted(signal);
         await settleP;
+        var tGrab = performance.now();
         var fr = await grab(2);
+        stepLog.push({ n: s, kind: cur.kind, grab_start_perf_ms: Math.round(tGrab * 10) / 10, grab_end_perf_ms: Math.round(performance.now() * 10) / 10,
+                       leds: cur.leds ? cur.leds.map(function (l) { return l.index != null ? l.index : l.node; }) : undefined });
         if (s + 1 < total) {  // light the next step; its settle timer runs while we crunch this one
           nextP = api.step(s + 1);
           settleP = nextP.then(function () { return sleep(settle); });
@@ -494,9 +500,11 @@
       await api.finish({ view: o.view, rows: rows, frame_w: vw, frame_h: vh,
                          dark_png_b64: b64(dk), overlay_png_b64: b64(ov) });
     } catch (e) {
+      if (rec) { rec.end({ error: (e && e.message) || String(e), aborted: !!(e && e.name === 'AbortError'), found: found }); rec = null; }
       try { await api.cancel(); } catch (_) { /* ignore */ }
       throw e;
     }
+    if (rec) rec.end({ found: found, total: rows.length, leds_total: ledsTotal, threshold: threshold, peaks: rows.map(function (r) { return r.peak; }) });
     return { found: found, total: rows.length, ms: Math.round(performance.now() - t0) };
   }
 

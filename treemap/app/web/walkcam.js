@@ -44,8 +44,12 @@
 
     status({ phase: 'sync' });
     var clk = await B.syncClock(api);
-    var sch = await api.start();
+    var rec = null, winLog = [];
+    try { if (o.record !== false && root.ScanRecorder) rec = root.ScanRecorder.begin(video, { view: o.view || 'walk', mode: 'walk', extra: o.recordMeta }); } catch (_) { rec = null; }
+    var sch;
+    try { sch = await api.start(); } catch (e) { if (rec) rec.end({ error: (e && e.message) || String(e) }); throw e; }
     var off = clk.offset;                                    // server - phone, ms
+    if (rec) rec.annotate({ session_id: sch.session_id || sch.session || null, schedule: sch, clock_offset_ms: off });
     var period = sch.symbol_ms * sch.symbols_per_repeat;
     var t0Phone = sch.t0_epoch_ms - off;
     var maxCands = Math.round((sch.n || 300) * 1.15);
@@ -107,6 +111,7 @@
       try {
         var r = await api.sample({ heading_deg: heading, tracks: tracks, frame_w: vw, frame_h: vh, clock_offset_ms: off + base });
         accepted++;
+        winLog.push({ window_start_perf_ms: Math.round(win.B - performance.timeOrigin), heading_deg: Math.round(heading * 10) / 10, decoded: r.decoded, total: r.total, samples: r.samples });
         if (o.overlayCanvas) drawDots(o.overlayCanvas, vw, vh, cands, scale);
         status({ phase: 'window', ok: true, heading: heading, decoded: r.decoded, total: r.total, samples: r.samples,
                  bins: r.covered_bins_15deg || [], accepted: accepted });
@@ -169,9 +174,13 @@
     if (signal) signal.addEventListener('abort', function () { finish({ aborted: true }); }, { once: true });
     var res = await done;
     if (stopLoop) stopLoop();
-    if (res && res.error) throw res.error;
+    if (res && res.error) { if (rec) rec.end({ error: (res.error && res.error.message) || String(res.error), windows: winLog }); throw res.error; }
     var t1 = Date.now();                                      // let an in-flight upload finish (max 4 s)
     while ((busy || queue.length) && Date.now() - t1 < 4000) await sleep(50);
+    if (rec) {
+      var last = winLog[winLog.length - 1];
+      rec.end({ found: last ? last.decoded : 0, total: last ? last.total : sch.n || 0, windows: winLog, accepted: accepted, dropped: dropped, failed: failed, aborted: !!(res && res.aborted) });
+    }
     return { windows: accepted, dropped: dropped, failed: failed, ms: Math.round(performance.now() - t00) };
   }
 

@@ -235,3 +235,22 @@ button.tplbtn small{white-space:normal}
 .steady[data-s=mid] .sdot{background:#ffd866}.steady[data-s=bad] .sdot{background:#ff6b6b}
 .steady .muted{color:#cfd8d2;font-size:12px}.steady svg{color:#9be9a8}
 .replaybanner{position:absolute;left:0;right:0;bottom:0;padding:8px 10px;text-align:center;font-weight:600;font-size:14px;background:rgba(150,70,0,.88);color:#fff;z-index:2}
+
+/* recordings + test set cards (Settings > Advanced) */
+#recCard,#tsCard{padding:12px;background:#0f1d15}
+#recCard h3,#tsCard h3{margin-top:4px}
+.recItem{border:1px solid var(--line);border-radius:12px;padding:10px;margin:0 0 10px}
+.recItem.open{border-color:#3b6a8a}
+.recHd{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;margin-bottom:2px}
+.recHd .badge{margin:0}
+.recBtns{margin:8px 0 0}.recBtns button{min-width:0;padding:0 8px}
+.recVideo{display:block;width:100%;max-height:60vh;background:#000;border-radius:8px;margin:10px 0}
+.recOverlay{display:block;width:100%;max-height:55vh;object-fit:contain;border-radius:8px;margin:8px 0;background:#000}
+.recCmp{margin:6px 0;font-size:15px}
+.recFill{height:100%;background:linear-gradient(90deg,var(--grn),var(--gold));transition:width .3s}
+.tsSteps{padding-left:20px;margin:8px 0}.tsSteps li{margin:6px 0;color:var(--mut);font-size:14px}.tsSteps li.done{color:#9be9a8}
+.tsSteps li b{color:var(--fg,#e6efe9)}
+.tsScore{width:100%;border-collapse:collapse;margin:8px 0}.tsScore th,.tsScore td{text-align:left;padding:4px 0;border-bottom:1px solid var(--line);font-size:14px}
+.tsScore td+td,.tsScore th+th{text-align:right}
+.tsList summary{min-height:44px;display:flex;align-items:center;cursor:pointer;color:var(--mut)}
+#tsCard select,#tsCard input[type=text]{min-width:0;width:100%}

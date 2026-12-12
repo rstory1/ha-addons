@@ -7,6 +7,7 @@
  *   spike(t0, t1) -> bool
  *   calibrate(t0, t1, mdx, mdy) -> {used, ...}
  *   status() -> {active, samples, hz, fov_scale:{x,y}, signs, agree_px, bias}
+ *   samples(t0, t1) -> [[t_ms, alpha, beta, gamma], ...]   raw buffer (deg/s), for the scan recorder
  *   stop()
  *   configure({spikeDps, spikeAccel, signs:{x,y,roll}, holdMs})
  *
@@ -366,7 +367,20 @@
     }
     function stop() { stopListening(); }
 
-    return { start: start, stop: stop, setLens: setLens, predict: predict, spike: spike,
+    /** Raw rotation-rate samples with t0 <= t <= t1 (performance.now() ms): [[t_ms, alpha, beta, gamma], ...] in deg/s.
+     *  The buffer only keeps the last cfg.bufMs, so long recordings must poll this periodically. */
+    function samples(t0, t1) {
+      var out = [], len = buf.length;
+      if (t0 == null) t0 = -Infinity;
+      if (t1 == null) t1 = Infinity;
+      for (var i = lowerBound(t0); i < len && buf[i].t <= t1; i++) {
+        var s = buf[i];
+        out.push([Math.round(s.t * 100) / 100, Math.round(s.a * 1000) / 1000, Math.round(s.b * 1000) / 1000, Math.round(s.g * 1000) / 1000]);
+      }
+      return out;
+    }
+
+    return { start: start, stop: stop, samples: samples, setLens: setLens, predict: predict, spike: spike,
              calibrate: calibrate, status: status, configure: configure, _create: create };
   }
 

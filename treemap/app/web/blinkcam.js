@@ -835,7 +835,7 @@
     if (!video) throw new Error('Call BlinkCam.open() first');
     var api = o.api, signal = o.signal, prog = o.onProgress || function () {}, t00 = nowMs();
     var doc = o.document || (typeof document !== 'undefined' ? document : root.document);
-    var notes = [], stopLoop = null;
+    var notes = [], stopLoop = null, rec = null;
     var dims = null, cv = null, cx = null, gray = null, fc = null, fx = null, fullRes = true;
     var useMotion = o.motion !== false, maxReplays = o.maxReplays == null ? 3 : o.maxReplays;
     var rc = null, rx = null, regBuf = null, rw = 0, rh = 0;
@@ -885,8 +885,11 @@
       var rDisc = useFull ? discRadius(scale) : 2, discM = discMask(rDisc), rRef = refineRadius(scale);
       function readFull(x, y, side) { return fx.getImageData(x, y, side, side).data; }
 
+      // record the raw video (same stream/resolution as the scan) + frame timing; the upload runs after the scan
+      try { if (o.record !== false && root.ScanRecorder) rec = root.ScanRecorder.begin(video, { view: o.view, mode: 'blink', extra: o.recordMeta }); } catch (_) { rec = null; }
       var sch = await api.start(o.view);
       var clockOffset = clk.offset;                    // server - phone, ms
+      if (rec) rec.annotate({ session_id: sch.session_id || sch.session || null, schedule: sch, clock_offset_ms: clockOffset });
       var symMs = sch.symbol_ms, P = sch.symbols_per_repeat, R = sch.repeats, G = sch.groups || 1;
       var pilotSym = sch.pilot_symbols || 0, slotSym = sch.slot_symbols || (pilotSym + R * P);
       var tStart = (sch.t_start_epoch_ms != null ? sch.t_start_epoch_ms : sch.t0_epoch_ms - pilotSym * symMs) - clockOffset;
@@ -1195,11 +1198,19 @@
         frame_jpg_b64: snap.frame, dark_png_b64: snap.dark, overlay_png_b64: overlayB64, keep: !!o.keep };
       var res = await api.finish(payload);
       prog({ phase: 'done', frac: 1, found: res && res.found, total: res && res.total });
+      if (rec) {
+        var dec = {}; if (res && typeof res === 'object') Object.keys(res).forEach(function (k) { var v = res[k]; if (v == null || typeof v !== 'object') dec[k] = v; });
+        rec.end({ found: res && res.found, total: res && res.total, saved: !(res && res.saved === false), reason: res && res.reason,
+                  candidates: tracks.length, fps: Math.round(fps * 10) / 10, replays: replays, notes: notes, decode: dec,
+                  group_info: payload.group_info, client: payload.client, gyro: payload.gyro, registration_ms: payload.registration_ms });
+        rec = null;
+      }
       return { found: res && res.found, total: res && res.total, saved: !(res && res.saved === false),
                reason: res && res.reason, candidates: tracks.length, ms: Math.round(nowMs() - t00),
                notes: notes, width: vw, height: vh, fps: Math.round(fps * 10) / 10, replays: replays.length, payload: payload };
     } catch (e) {
       if (stopLoop) stopLoop();
+      if (rec) { rec.end({ error: (e && e.message) || String(e), aborted: !!(e && e.name === 'AbortError') }); rec = null; }
       if (typeof safety !== 'undefined' && safety) clearTimeout(safety);
       try { await api.cancel(); } catch (_) { /* ignore */ }
       throw e;

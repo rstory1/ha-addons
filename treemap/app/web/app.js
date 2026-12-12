@@ -85,7 +85,7 @@ function selectTab(name) {
   if (name === "play") { mountTree($("tree3d")); loadLib(); }
   if (name === "schedule") loadSchedules();
   if (name === "map") { renderWizard(); pollStatus(); }
-  if (name === "settings") { loadConfig(); if (window.Wave3) window.Wave3.loadReactions(); }
+  if (name === "settings") { loadConfig(); if (window.Wave3) window.Wave3.loadReactions(); if (typeof loadRecordings === "function" && $("advanced").open) loadRecordings(); }
 }
 function mountTree(canvas) {
   if (!window.Tree3D || !canvas) return;
@@ -673,6 +673,31 @@ function stopCamera() {
 }
 $("btnCam").onclick = () => { camFailed = false; startCamera(); };
 
+/* ---- scan recording: "Record scans" toggle + background upload progress (recorder.js) ---- */
+(function recorderUi() {
+  const SR = window.ScanRecorder, lb = $("lensBox");
+  if (!SR || !lb) return;
+  const box = document.createElement("div");
+  box.className = "recbox";
+  box.innerHTML = '<label class="muted"><input type="checkbox" id="recToggle"> Record scans (raw video for analysis)</label>'
+    + '<div id="recStatus" class="muted" hidden></div><button id="recFinish" class="small secondary" type="button" hidden>Finish upload</button>';
+  lb.insertAdjacentElement("afterend", box);
+  const tg = box.querySelector("#recToggle"), st = box.querySelector("#recStatus"), fb = box.querySelector("#recFinish");
+  tg.checked = SR.enabled();
+  tg.onchange = () => SR.setEnabled(tg.checked);
+  const mb = (n) => Math.round(n / 1048576) + " MB";
+  fb.onclick = () => { fb.hidden = true; SR.resume(); };
+  SR.onStatus((s) => {
+    const left = SR.pending().filter((x) => x.state === "paused").length;
+    if (s.state === "recording") { st.hidden = false; st.textContent = "Recording " + mb(s.bytes || 0); }
+    else if (s.state === "uploading") { st.hidden = false; st.textContent = `Uploading recording ${mb(s.sent || 0)} / ${mb(s.bytes || 0)}`; }
+    else if (s.state === "paused") { st.hidden = false; st.textContent = "Recording upload paused (" + (s.error || "offline") + ")"; }
+    else if (s.state === "done") { st.textContent = "Recording uploaded"; setTimeout(() => { if (!SR.pending().length) st.hidden = true; }, 4000); }
+    fb.hidden = !left;
+  });
+  document.addEventListener("visibilitychange", () => { if (!document.hidden && SR.pending().some((x) => x.state === "paused")) fb.hidden = false; });
+})();
+
 
 /* ---- hand-held motion: gyro permission + steadiness indicator ---- */
 let gyroP = null;
@@ -722,6 +747,12 @@ function scanSummary(r, fin) {
   return parts.join(" · ");
 }
 
+/* one rule for "is this scan good": 35%+ of all lights (one side of the tree shows about half) */
+const GOOD_FRAC = 0.35;
+const scanOk = (found, total) => found / Math.max(1, total) >= GOOD_FRAC;
+const scanVerdict = (found, total) => scanOk(found, total)
+  ? '<span class="good">&#10003; (one side shows about half)</span>' : '<span class="warn">- low, try again</span>';
+
 function setScanUi(busy) {
   scanning = busy;
   $("btnScan").disabled = busy; $("btnStop").disabled = !busy; $("btnCam").disabled = busy;
@@ -744,12 +775,12 @@ $("btnStop").onclick = () => run(async () => {
   if (abortCtl) abortCtl.abort();
   await api("api/stop", "POST"); pollStatus();
 });
-async function scanPhone(v) {
+async function scanPhone(v, ts) {          // ts = {testset_id, role} for a test-set scan (output goes to the test set)
   if (!window.isSecureContext) { toast("The phone camera needs the HTTPS address."); return; }
   if (!camOn) { camFailed = false; await startCamera(); if (!camOn) return; }
   let sid = null;
   const wrap = {
-    start: async (vw) => { const r = await api("api/phonemap/start", "POST", { view: vw }); sid = r.session_id; return r; },
+    start: async (vw) => { const r = await api("api/phonemap/start", "POST", ts ? { view: vw, testset_id: ts.testset_id } : { view: vw }); sid = r.session_id; return r; },
     step: (n) => api("api/phonemap/step", "POST", { session_id: sid, n }),
     finish: (p) => api("api/phonemap/finish", "POST", Object.assign({ session_id: sid }, p)),
     cancel: () => sid ? api("api/phonemap/cancel", "POST", { session_id: sid }) : Promise.resolve(),
@@ -758,30 +789,32 @@ async function scanPhone(v) {
   const ov = $("camOverlay"); ov.getContext("2d").clearRect(0, 0, ov.width, ov.height);
   $("progBar").style.width = "0%"; $("progText").textContent = "Starting...";
   try {
-    const r = await window.MapCam.run({ view: v, api: wrap, threshold: (cfg && +cfg.threshold) || 40, overlayCanvas: ov, signal: abortCtl.signal,
+    const r = await window.MapCam.run({ view: v, api: wrap, threshold: (cfg && +cfg.threshold) || 40, overlayCanvas: ov, signal: abortCtl.signal, recordMeta: ts || undefined,
       onProgress: (p) => {
         $("progBar").style.width = (100 * p.step / p.steps).toFixed(1) + "%";
         $("progText").textContent = `Step ${p.step}/${p.steps} - found ${p.found}/${p.total}`;
       } });
     $("progBar").style.width = "100%";
     $("progText").textContent = `Done in ${Math.round(r.ms / 1000)} s`;
-    $("scanResult").innerHTML = `Found ${r.found}/${r.total} <span class="${r.found / Math.max(1, r.total) >= 0.35 ? "good" : "warn"}">${r.found / Math.max(1, r.total) >= 0.35 ? "&#10003; (one side shows about half)" : "- low, try again"}</span>`;
+    $("scanResult").innerHTML = `Found ${r.found}/${r.total} ${scanVerdict(r.found, r.total)}`;
     await pollStatus();
-    const nx = nextView(); if (nx) { wiz.view = nx; renderViewPick(); saveWiz(); }
+    if (!ts) { const nx = nextView(); if (nx) { wiz.view = nx; renderViewPick(); saveWiz(); } }
+    return r;
   } catch (e) {
     if (e && e.name === "AbortError") { $("progText").textContent = "Stopped"; }
-    else { $("progText").textContent = "Scan failed"; toast(friendly(e), "err"); }
+    else { $("progText").textContent = "Scan failed"; if (!ts) toast(friendly(e), "err"); }
+    if (ts) throw e;                                  // the test-set card shows the error
   } finally { abortCtl = null; setScanUi(false); renderViewPick(); }
 }
 
 const BLINK_PHASES = { sync: "Syncing clock...", pilot: "Finding the lights...", refine: "Finding the lights...", candidates: "Locked on", sampling: "Reading the blink codes...", upload: "Decoding...", done: "Done" };
-async function scanBlink(v, keep) {
+async function scanBlink(v, keep, ts) {
   if (!window.isSecureContext) { toast("The phone camera needs the HTTPS address."); return; }
   if (!camOn) { camFailed = false; await startCamera(); if (!camOn) return; }
   gyroLens();
   let sess = null, fin = null;
   const wrap = {
-    start: async (vw) => { const r = await api("api/blinkmap/start", "POST", { view: vw }); sess = r.session_id || r.session || null; return r; },
+    start: async (vw) => { const r = await api("api/blinkmap/start", "POST", ts ? { view: vw, testset_id: ts.testset_id } : { view: vw }); sess = r.session_id || r.session || null; return r; },
     time: () => api("api/blinkmap/time"),
     replay: (a) => api("api/blinkmap/replay", "POST", { session: sess, group: a && typeof a === "object" ? a.group : a }),
     finish: async (p) => { fin = await api("api/blinkmap/finish", "POST", Object.assign({}, p, { session: p.session || sess })); return fin; },
@@ -792,7 +825,7 @@ async function scanBlink(v, keep) {
   const ov = $("camOverlay"); ov.getContext("2d").clearRect(0, 0, ov.width, ov.height);
   $("progBar").style.width = "0%"; $("progText").textContent = "Starting...";
   try {
-    const r = await window.BlinkCam.run({ view: v, api: wrap, video: $("camVideo"), overlayCanvas: ov, signal: abortCtl.signal, keep: !!keep,
+    const r = await window.BlinkCam.run({ view: v, api: wrap, video: $("camVideo"), overlayCanvas: ov, signal: abortCtl.signal, keep: !!keep, recordMeta: ts || undefined,
       onProgress: (p) => {
         steadyUpdate(p);
         if (p.phase === "note") { toast(p.note); return; }
@@ -813,17 +846,18 @@ async function scanBlink(v, keep) {
         await pollStatus(); renderViewPick();
       });
     } else {
-      const ok = r.found / Math.max(1, r.total) >= 0.35;
-      $("scanResult").innerHTML = `Found ${r.found}/${r.total} <span class="${ok ? "good" : "warn"}">${ok ? "&#10003;" : "- low, try again"}</span>`;
-      const nx = nextView(); if (nx) { wiz.view = nx; renderViewPick(); saveWiz(); }
+      $("scanResult").innerHTML = `Found ${r.found}/${r.total} ${scanVerdict(r.found, r.total)}`;
+      if (!ts) { const nx = nextView(); if (nx) { wiz.view = nx; renderViewPick(); saveWiz(); } }
     }
     const sm = scanSummary(r, fin);
     if (sm) $("scanResult").insertAdjacentHTML("beforeend", `<div class="muted" id="scanSummary">${esc(sm)}</div>`);
     if (r.notes && r.notes.length) $("scanResult").insertAdjacentHTML("beforeend", `<div class="muted">${esc(r.notes.filter((n) => !/^Hold steadier/.test(n)).join(" "))}</div>`);
     await pollStatus();
+    return r;
   } catch (e) {
     if (e && e.name === "AbortError") { $("progText").textContent = "Stopped"; }
-    else { $("progText").textContent = "Scan failed"; toast(friendly(e), "err"); }
+    else { $("progText").textContent = "Scan failed"; if (!ts) toast(friendly(e), "err"); }
+    if (ts) throw e;
   } finally { abortCtl = null; steadyReset(); setScanUi(false); renderViewPick(); }
 }
 
@@ -1080,6 +1114,162 @@ $("llmSave").onclick = () => run(async () => {
   await loadKeyStatus(); toast("Saved", "ok");
 });
 $("llmRemove").onclick = () => run(async () => { await api("api/llm/key", "DELETE"); $("llmKey").value = ""; await loadKeyStatus(); });
+
+/* ======================================================================
+   TEST SETS + RECORDINGS (recorder.js, testset.js, api/recordings, api/offline)
+   ====================================================================== */
+/* Wait for the recording of the scan that just ran to finish uploading; resolves its server rec_id (or null). */
+function recCapture(mode, view) {
+  const SR = window.ScanRecorder;
+  let started = false, fin = null, wake = null;
+  const on = (st) => {
+    if (!st || st.mode !== mode || (st.view != null && st.view !== view)) return;
+    if (st.state === "recording" || st.state === "uploading") started = true;
+    if (st.state === "done") { fin = { id: st.rec_id }; if (wake) wake(); }
+    else if (st.state === "paused" || st.state === "error") { fin = { id: null, error: st.error }; if (wake) wake(); }
+  };
+  if (SR) SR.onStatus(on);
+  return { result: async (maxMs = 600000) => {
+    const t0 = Date.now();
+    if (!started) await sleep(1500);                    // MediaRecorder needs a moment to flush after the scan
+    while (started && !fin && Date.now() - t0 < maxMs) await new Promise((r) => { wake = r; setTimeout(r, 1000); });
+    wake = null;
+    if (fin && fin.error) toast("Recording upload failed: " + fin.error, "err");
+    return fin && fin.id ? fin.id : null;
+  }, off: () => { started = false; fin = { id: null }; } };
+}
+/* A normal Map scan (camera, overlay, progress) driven from the Settings test-set card. */
+async function testsetScan(kind, o) {
+  const SR = window.ScanRecorder;
+  if (!window.isSecureContext) throw new ApiError("The phone camera needs the HTTPS address.", 0);
+  if (scanning || walking) throw new ApiError("A scan is already running.", 409);
+  const wasRec = SR ? SR.enabled() : false, prev = { step: wiz.step, mode: wiz.mode, view: wiz.view };
+  const ts = { testset_id: o.testset_id, role: o.role };
+  if (SR) SR.setEnabled(true);                          // a test set is worthless without its video
+  if (kind === "blink") gyroBegin();                    // must run inside the tap
+  wiz.step = 3; wiz.mode = kind === "blink" ? "blink" : "phone"; wiz.view = o.view;
+  selectTab("map");
+  const cap = recCapture(kind === "blink" ? "blink" : "classic", o.view);
+  try {
+    for (let i = 0; i < 150 && !camOn; i++) { await sleep(100); if (camFailed) break; }
+    if (!camOn) throw new ApiError("The camera did not start.", 0);
+    for (let n = 3; n > 0; n--) { $("progText").textContent = `Hands off the phone... starting in ${n}`; await sleep(1000); }
+    const r = kind === "blink" ? await scanBlink(o.view, false, ts) : await scanPhone(o.view, ts);
+    return Object.assign({}, r, { rec_id: await cap.result() });
+  } finally {
+    cap.off();
+    if (SR) SR.setEnabled(wasRec);
+    Object.assign(wiz, prev); saveWiz();
+    selectTab("settings");
+  }
+}
+const startBlinkScan = (o) => testsetScan("blink", o);
+const startClassicScan = (o) => testsetScan("classic", o);
+
+/* Recordings card */
+const recUi = { list: [], open: null, offline: null /* null = unknown, true/false once probed */, job: {}, err: "" };
+const fmtMB = (b) => b >= 1e8 ? (b / 1e9).toFixed(2) + " GB" : (b / 1048576).toFixed(1) + " MB";
+function recWhen(r) {
+  const m = /^(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)(\d\d)/.exec(r.rec_id || "");
+  const d = r.created ? new Date(r.created) : m ? new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]) : null;
+  return d && !isNaN(d) ? d.toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : r.rec_id;
+}
+const recCount = (n) => n == null ? "-" : String(n);
+async function probeOffline(id) {
+  if (recUi.offline !== null || !id) return;
+  try { await api("api/offline/" + encodeURIComponent(id) + "/status"); recUi.offline = true; }
+  catch (e) { recUi.offline = !(e.status === 404 && /^not found$/i.test(e.message || "")); }   // generic 404 = module not installed
+}
+async function loadRecordings() {
+  const box = $("recCard"); if (!box) return;
+  try { recUi.list = asList(await api("api/recordings"), "recordings"); recUi.err = ""; }
+  catch (e) { recUi.list = []; recUi.err = friendly(e); }
+  await probeOffline(recUi.list[0] && recUi.list[0].rec_id);
+  drawRecordings();
+}
+function recOfflineHtml(r) {
+  const j = recUi.job[r.rec_id] || {};
+  let h = "";
+  if (j.busy) {
+    const pct = j.pct != null ? Math.round(j.pct) : null;
+    h += `<div class="muted">Reprocessing${pct != null ? " " + pct + "%" : "..."}${j.msg ? " - " + esc(j.msg) : ""}</div><div class="bar"><div class="recFill" style="width:${pct != null ? pct : 5}%"></div></div>`;
+  } else if (j.error) h += `<div class="bad">${esc(j.error)}</div>`;
+  if (j.overlay || r.offline_found != null) {
+    h += `<div class="recCmp">Live found <b>${recCount(r.live_found)}</b> &middot; offline found <b>${recCount(j.found != null ? j.found : r.offline_found)}</b></div>`;
+    if (j.overlay) h += `<img class="recOverlay" alt="Offline decode overlay" src="api/offline/${encodeURIComponent(r.rec_id)}/overlay.png?t=${j.overlay}">`;
+  }
+  if (recUi.offline) {
+    h += `<div class="row"><button type="button" class="small secondary grow" data-act="run"${j.busy ? " disabled" : ""}>Reprocess from video</button>`
+      + (r.offline_found != null || j.overlay ? `<button type="button" class="small secondary grow" data-act="apply"${j.busy ? " disabled" : ""}>Use this result</button>` : "") + "</div>";
+  }
+  return h;
+}
+function drawRecordings() {
+  const box = $("recCard"); if (!box) return;
+  const items = recUi.list.map((r) => {
+    const open = recUi.open === r.rec_id;
+    const badges = (r.testset_id ? '<span class="badge usable">test set</span>' : r.pinned ? '<span class="badge good">pinned</span>' : "")
+      + (r.done === false ? '<span class="badge redo">partial</span>' : "");
+    return `<div class="recItem${open ? " open" : ""}" data-id="${esc(r.rec_id)}">`
+      + `<div class="recHd"><b>${esc(recWhen(r))}</b> <span>${esc(r.view || "?")} &middot; ${esc(r.mode || "?")}</span>${badges}</div>`
+      + `<div class="muted">${fmtMB(r.bytes || 0)} &middot; live found ${recCount(r.live_found)} &middot; offline found ${recCount(r.offline_found)}</div>`
+      + `<div class="row recBtns"><button type="button" class="small secondary grow" data-act="play">${open ? "Close" : "Play"}</button>`
+      + `<button type="button" class="small secondary grow" data-act="pin"${r.testset_id ? " disabled" : ""}>${r.pinned && !r.testset_id ? "Unpin" : "Pin"}</button>`
+      + `<button type="button" class="small danger grow" data-act="del">Delete</button></div>`
+      + (open ? `<video class="recVideo" controls playsinline preload="metadata" src="api/recordings/${encodeURIComponent(r.rec_id)}/video"></video>${recOfflineHtml(r)}` : "")
+      + "</div>";
+  }).join("");
+  box.innerHTML = `<h3>Recordings</h3><p class="muted">Raw video of recent scans (the newest 20 unpinned are kept; pinned and test-set ones stay). Not part of the backup.</p>`
+    + (recUi.err ? `<p class="bad">${esc(recUi.err)}</p>` : "")
+    + (items || (recUi.err ? "" : '<p class="muted">No recordings yet. Scans are recorded while "Record scans" is on (Map tab, step 3).</p>'))
+    + `<button type="button" class="small secondary full" id="recReload">Refresh</button>`;
+  $("recReload").onclick = loadRecordings;
+  box.querySelectorAll(".recItem button[data-act]").forEach((b) => b.onclick = () => recAction(b.closest(".recItem").dataset.id, b.dataset.act));
+}
+async function recAction(id, act) {
+  const r = recUi.list.find((x) => x.rec_id === id); if (!r) return;
+  if (act === "play") { recUi.open = recUi.open === id ? null : id; return drawRecordings(); }
+  if (act === "pin") { await run(() => api("api/recordings/" + encodeURIComponent(id) + "/pin", "POST", { pinned: !r.pinned })); return loadRecordings(); }
+  if (act === "del") {
+    if (!(await askConfirm("Delete recording?", "The video and its decode results are removed from the server.", "Delete"))) return;
+    await run(() => api("api/recordings/" + encodeURIComponent(id), "DELETE"));
+    if (recUi.open === id) recUi.open = null;
+    return loadRecordings();
+  }
+  if (act === "run") return recReprocess(id);
+  if (act === "apply") {
+    if (!(await askConfirm("Use the offline result?", `Replaces the saved '${r.view || "this"}' side map with the result decoded from this video (live found ${recCount(r.live_found)}, offline found ${recCount(r.offline_found)}).`, "Use result", false))) return;
+    const out = await run(() => api("api/offline/" + encodeURIComponent(id) + "/apply", "POST", {}));
+    if (out !== undefined) { toast("Offline result applied", "ok"); pollStatus(); }
+  }
+}
+const recDone = (s) => /^(done|finished|complete|completed|ok|success)$/i.test(s.state || s.status || "") || s.done === true;
+const recFailed = (s) => /^(error|failed|fail)$/i.test(s.state || s.status || "") || !!s.error;
+async function recReprocess(id) {
+  const j = recUi.job[id] = { busy: true, pct: null };
+  drawRecordings();
+  try {
+    try { await api("api/offline/" + encodeURIComponent(id) + "/run", "POST", {}); }
+    catch (e) {
+      if (e.status === 404 && /^not found$/i.test(e.message || "")) { recUi.offline = false; j.busy = false; return drawRecordings(); }
+      if (e.status !== 409) throw e;                     // 409 = already running: just follow it
+    }
+    for (let i = 0; i < 1500; i++) {
+      await sleep(1000);
+      const s = await api("api/offline/" + encodeURIComponent(id) + "/status");
+      let p = s.progress != null ? s.progress : s.pct != null ? s.pct : s.frac;
+      if (p != null) { p = +p; j.pct = Math.max(0, Math.min(100, p <= 1 ? p * 100 : p)); }
+      j.msg = s.message || s.phase || ""; j.found = s.found != null ? s.found : j.found;
+      if (recFailed(s)) throw new Error(s.error || s.message || "Offline decode failed");
+      if (recDone(s)) break;
+      if (recUi.open === id) drawRecordings();
+    }
+    j.busy = false; j.overlay = Date.now();
+    await loadRecordings();
+  } catch (e) { j.busy = false; j.error = friendly(e); drawRecordings(); }
+}
+$("advanced").addEventListener("toggle", () => { if ($("advanced").open) loadRecordings(); });
+if (window.TestSet && $("tsCard")) window.TestSet.mount($("tsCard"), { api, toast, startBlinkScan, startClassicScan });
 
 /* ======================================================================
    POLLING

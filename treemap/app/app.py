@@ -41,10 +41,12 @@ import phone_map
 import presets
 import preview
 import reactions
+import recordings
 import refine
 import scene
 import scheduler
 import solve_3d
+import testset
 import walkaround
 import wled
 
@@ -1395,9 +1397,21 @@ class Controller:
             threading.Thread(target=self.start_mqtt, name="mqtt-start", daemon=True).start()
 
     # ---- phone-camera mapping -----------------------------------------------------
-    def phonemap_start(self, view, only=None):
+    def _testset_out(self, testset_id):
+        """Folder for a test-set classic scan (instead of captures/); ApiError for a bad/missing/final test set."""
+        try:
+            return testset.classic_dir(recordings.media_root(), testset_id)
+        except testset.TestSetError as e:
+            raise ApiError(e.status, e.message)
+
+    def phonemap_start(self, view, only=None, testset_id=None):
         if view not in VIEWS:
             raise ApiError(400, f"view must be one of {VIEWS}")
+        out_dir = None
+        if testset_id:
+            if only is not None:
+                raise ApiError(400, "A test-set scan cannot be a touch-up.")
+            out_dir = self._testset_out(testset_id)      # never touches captures/
         cfg = self.get_config()
         self._need_nodes(cfg)
         with self._pm_lock:
@@ -1406,7 +1420,8 @@ class Controller:
             self._check_not_busy()
             session = phone_map.PhoneMapSession(
                 cfg["nodes"], lambda: self.lighter_factory(cfg["nodes"], cfg["udp_port"]),
-                settle_ms=cfg["settle_ms"], parallel=int(cfg.get("parallel", 3)), only=only)
+                settle_ms=cfg["settle_ms"], parallel=1 if out_dir else int(cfg.get("parallel", 3)), only=only)
+            session.out_dir = out_dir                    # None = captures_dir
             if only is not None and len(session.steps) <= 2:
                 raise ApiError(400, "None of the requested bulbs exist.")
 
@@ -1468,7 +1483,8 @@ class Controller:
             raise ApiError(400, "rows must be a list")
         try:
             res = s.finish(view, rows, int(body.get("frame_w") or 0), int(body.get("frame_h") or 0),
-                           self.captures_dir, self._b64_bytes(body.get("dark_png_b64")),
+                           getattr(s, "out_dir", None) or self.captures_dir,
+                           self._b64_bytes(body.get("dark_png_b64")),
                            self._b64_bytes(body.get("overlay_png_b64")))
         except (KeyError, TypeError, ValueError) as e:
             raise ApiError(400, f"bad rows: {e}")
@@ -1559,10 +1575,14 @@ class Controller:
             raise ApiError(404, "No such mapping session (it may have timed out).")
         return slot
 
-    def blinkmap_start(self, view, groups=None, symbol_ms=None):
-        """Start a grouped blink scan.  groups (1-8) / symbol_ms override the config for this scan."""
+    def blinkmap_start(self, view, groups=None, symbol_ms=None, testset_id=None):
+        """Start a grouped blink scan.  groups (1-8) / symbol_ms override the config for this scan.
+        With testset_id the results (csv, debug, frame, overlay) go to <test set>/blink/, not captures/."""
         if view not in VIEWS:
             raise ApiError(400, f"view must be one of {VIEWS}")
+        out_dir = None
+        if testset_id:
+            out_dir = self._testset_out(testset_id).parent / "blink"
         cfg = self.get_config()
         g = cfg.get("blink_groups", 4) if groups is None else groups
         sym = cfg.get("blink_symbol_ms", 133) if symbol_ms is None else symbol_ms
@@ -1570,7 +1590,11 @@ class Controller:
               "repeats": int(cfg.get("blink_repeats", 3)),
               "pilot_symbols": int(cfg.get("blink_pilot_symbols", 8)),
               "groups": _num(g, "groups", 1, blinkmap.MAX_GROUPS, int)}
-        _, sched = self._blink_open("blink", view, kw)
+        slot, sched = self._blink_open("blink", view, kw)
+        slot["out_dir"] = out_dir
+        if out_dir:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            sched["testset_id"] = testset_id
         sched["view"] = view
         sched["total_ms"] = blinkmap.total_ms(sched)
         return sched
@@ -1586,12 +1610,15 @@ class Controller:
         images = {"frame": self._b64_bytes(body.get("frame_jpg_b64")),
                   "dark": self._b64_bytes(body.get("dark_png_b64"))}
         min_frac = float(self.get_config().get("blink_min_frac", blinkmap.MIN_SAVE_FRAC))
+        out_dir = slot.get("out_dir")                    # test-set scan: its own folder, always saved
         try:
-            res = slot["session"].finish(payload, self.captures_dir, images=images,
-                                         min_frac=min_frac, keep=bool(body.get("keep")))
+            res = slot["session"].finish(payload, out_dir or self.captures_dir, images=images,
+                                         min_frac=min_frac, keep=bool(body.get("keep")) or bool(out_dir))
         except (KeyError, TypeError, ValueError) as e:
             raise ApiError(400, f"bad tracks: {e}")
-        if res.get("saved"):
+        if out_dir:
+            pass                                         # never touches captures/ or the pending "keep anyway" slot
+        elif res.get("saved"):
             self._blink_pending.pop(view, None)
         elif slot["session"].pending:
             self._blink_pending[view] = slot["session"].pending
@@ -2181,6 +2208,15 @@ def create_app(config_path=None, captures_dir=None, coords_path=None, background
 
     app = FastAPI(title="Tree mapper", lifespan=lifespan)
     app.state.ctl = ctl
+    app.include_router(recordings.make_router(ctl))
+    app.include_router(testset.make_router(ctl))
+    try:                                   # the offline decoder is a separate module: the app runs without it
+        import offline_api
+        app.include_router(offline_api.make_router(ctl))
+    except ImportError:
+        pass
+    except Exception as e:                 # half-written / broken module: warn, never block startup
+        print("offline_api not loaded:", e)
 
     @app.exception_handler(ApiError)
     async def api_error(_req, exc):
@@ -2470,7 +2506,7 @@ def create_app(config_path=None, captures_dir=None, coords_path=None, background
     # ---- phone-camera mapping ----------------------------------------------------
     @app.post("/api/phonemap/start")
     def phonemap_start(body: dict = Body(...)):
-        return ctl.phonemap_start(body.get("view"))
+        return ctl.phonemap_start(body.get("view"), testset_id=body.get("testset_id"))
 
     @app.post("/api/phonemap/step")
     def phonemap_step(body: dict = Body(...)):
@@ -2512,7 +2548,8 @@ def create_app(config_path=None, captures_dir=None, coords_path=None, background
 
     @app.post("/api/blinkmap/start")
     def blinkmap_start(body: dict = Body(...)):
-        return ctl.blinkmap_start(body.get("view"), body.get("groups"), body.get("symbol_ms"))
+        return ctl.blinkmap_start(body.get("view"), body.get("groups"), body.get("symbol_ms"),
+                                  testset_id=body.get("testset_id"))
 
     @app.post("/api/blinkmap/replay")
     def blinkmap_replay(body: dict = Body(...)):
