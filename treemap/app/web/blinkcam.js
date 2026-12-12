@@ -62,6 +62,27 @@
   }
 
   /** 3x3 binomial blur (1 2 1) twice-separable, replicate border. */
+  function boxBlur(a, w, h, r) {
+    // separable box blur via running sums (O(n))
+    var t = new Float32Array(w * h), o = new Float32Array(w * h), x, y, acc, k = 2 * r + 1;
+    for (y = 0; y < h; y++) {
+      var row = y * w; acc = 0;
+      for (x = -r; x <= r; x++) acc += a[row + Math.min(w - 1, Math.max(0, x))];
+      for (x = 0; x < w; x++) {
+        t[row + x] = acc / k;
+        acc += a[row + Math.min(w - 1, x + r + 1)] - a[row + Math.max(0, x - r)];
+      }
+    }
+    for (x = 0; x < w; x++) {
+      acc = 0;
+      for (y = -r; y <= r; y++) acc += t[Math.min(h - 1, Math.max(0, y)) * w + x];
+      for (y = 0; y < h; y++) {
+        o[y * w + x] = acc / k;
+        acc += t[Math.min(h - 1, y + r + 1) * w + x] - t[Math.max(0, y - r) * w + x];
+      }
+    }
+    return o;
+  }
   function blur3(src, w, h) {
     var tmp = new Float32Array(w * h), dst = new Float32Array(w * h), x, y, p;
     for (y = 0; y < h; y++) for (x = 0; x < w; x++) {
@@ -126,13 +147,21 @@
   function findCandidates(act, w, h, opts) {
     opts = opts || {};
     var n = w * h, s = blur3(act, w, h), i, x, y;
+    // local-contrast activity: subtract a wide box-blurred background so glow halos and whole-frame
+    // auto-exposure flicker don't push the threshold up to only-saturated-LEDs (seen on a real iPhone)
+    if (opts.localContrast !== false) {
+      var R = opts.bgRadius || Math.max(8, Math.round(0.02 * Math.max(w, h)));
+      var bg = boxBlur(s, w, h, R), s2 = new Float32Array(n);
+      for (i = 0; i < n; i++) s2[i] = Math.max(0, s[i] - bg[i]);
+      s = s2;
+    }
     // adaptive threshold: noise level of the activity map (median + robust sigma), not a fraction of the
     // brightest blob, so dim far LEDs are kept next to saturated near ones
     var floor = opts.minActivity == null ? 10 : opts.minActivity;
     var med = quantile(s, 0.5), dev = new Float32Array(n);
     for (i = 0; i < n; i++) dev[i] = Math.abs(s[i] - med);
     var sig = 1.4826 * quantile(dev, 0.5);
-    var thr = Math.max(floor * 0.5, med + Math.max(6 * sig, 4), 4);
+    var thr = Math.max(floor * 0.5, med + Math.max(4 * sig, 4), 4);
     // strict local maxima in a 5x5 neighbourhood (ties -> first in scan order)
     var peaks = [];
     for (y = 2; y < h - 2; y++) for (x = 2; x < w - 2; x++) {
@@ -496,7 +525,7 @@
         return gray;
       }
       function finishDetect(st) {
-        var found = findCandidates(activityImage(st.act), w, h, { maxCands: Math.round(m * 1.4) + 4 });
+        var found = findCandidates(activityImage(st.act), w, h, { maxCands: Math.round(m * 3) + 10, minDist: 5 });
         st.hull = found.hull; st.found = found;
         st.cands = found.cands;
         st.fpos = st.cands.map(function (c) { return [(c.x + 0.5) / scale - 0.5, (c.y + 0.5) / scale - 0.5]; });

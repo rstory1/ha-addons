@@ -279,7 +279,7 @@
   function pickDefault(cams, savedId) {
     if (!cams || !cams.length) return null;
     var i;
-    if (savedId) for (i = 0; i < cams.length; i++) if (cams[i].deviceId === savedId) return cams[i];
+    if (savedId) for (i = 0; i < cams.length; i++) if (cams[i].deviceId === savedId && cams[i].kind !== 'virtual') return cams[i];
     var order = ['wide', 'other', 'ultra', 'tele', 'virtual', 'front'];
     for (var k = 0; k < order.length; k++) {
       var hit = cams.filter(function (c) { return c.kind === order[k]; });
