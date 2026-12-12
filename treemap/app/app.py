@@ -62,11 +62,14 @@ DEFAULT_CONFIG = {
     "location": {"lat": 41.6611, "lon": -91.5302, "tz": "America/Chicago"},
     "mqtt": {"enabled": True},
     "default_preset": "classic-warm-white",
+    # blink scan: G interleaved groups (LED i in group i % G, played one after another), see blinkmap.py
+    "blink_groups": 4, "blink_symbol_ms": 133, "blink_repeats": 3, "blink_pilot_symbols": 8,
+    "blink_min_frac": 0.35,
 }
-APP_VERSION = "0.3.0"
+APP_VERSION = "0.3.1"
 BACKUP_TOP_FILES = ("config.json", "tree_coords.csv", "tree_coords_unrefined.csv",
                     "presets.json", "schedules.json", "scenes.json", "reactions.json")
-BACKUP_CAPTURE_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*\.(csv|json|png)")
+BACKUP_CAPTURE_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*\.(csv|json|png|jpg)")   # incl. blink_<view>_debug.json, <view>_frame.jpg
 BACKUP_MAX_BYTES = 64 * 1024 * 1024
 BUSY_MODES = ("capturing", "refining", "phonemap", "blinkmap")
 PLACEHOLDER_IPS = {"192.168.1.50", "192.168.1.51"}   # the shipped example nodes
@@ -74,7 +77,7 @@ PHONEMAP_MAX_S = 20 * 60                              # auto-cancel an abandoned
 BLINKMAP_MAX_S = 10 * 60                              # blink scan / walk-around: auto-cancel
 WALK_MAX_SAMPLES = 400
 # per-path request body limits (bytes) for the big blink-scan uploads; other paths are unlimited
-BODY_LIMITS = {"/api/blinkmap/finish": 2 * 1024 * 1024, "/api/walk/sample": 2 * 1024 * 1024}
+BODY_LIMITS = {"/api/blinkmap/finish": 12 * 1024 * 1024, "/api/walk/sample": 2 * 1024 * 1024}   # finish carries tracks + 3 images
 WLED_TIMEOUT_S = 1.5
 DEFAULT_PARAMS = {"brightness": 0.6, "speed": 1.0, "gamma": 2.2, "color": [255, 147, 41],
                   # extra params for the 3D effects (effects.EXTRA_PARAM_KEYS)
@@ -131,6 +134,16 @@ def validate_config(raw, base):
         cfg["settle_ms"] = _num(raw["settle_ms"], "settle_ms", 10, 5000, int)
     if "threshold" in raw:
         cfg["threshold"] = _num(raw["threshold"], "threshold", 1, 255)
+    if "blink_groups" in raw:
+        cfg["blink_groups"] = _num(raw["blink_groups"], "blink_groups", 1, blinkmap.MAX_GROUPS, int)
+    if "blink_symbol_ms" in raw:
+        cfg["blink_symbol_ms"] = _num(raw["blink_symbol_ms"], "blink_symbol_ms", 50, 400)
+    if "blink_repeats" in raw:
+        cfg["blink_repeats"] = _num(raw["blink_repeats"], "blink_repeats", 1, 6, int)
+    if "blink_pilot_symbols" in raw:
+        cfg["blink_pilot_symbols"] = _num(raw["blink_pilot_symbols"], "blink_pilot_symbols", 4, 16, int)
+    if "blink_min_frac" in raw:
+        cfg["blink_min_frac"] = _num(raw["blink_min_frac"], "blink_min_frac", 0.0, 1.0)
     if "udp_port" in raw:
         cfg["udp_port"] = _num(raw["udp_port"], "udp_port", 1, 65535, int)
     if "scan_mode" in raw:
@@ -317,6 +330,7 @@ class Controller:
         self.mqtt_error = None
         self._phonemap = None               # active PhoneMapSession (single slot)
         self._blink = None                  # active blink/walk session slot {kind, session, view, samples}
+        self._blink_pending = {}            # view -> unsaved blink decode ("Keep anyway")
         self._pm_lock = threading.Lock()    # guards both the phonemap and blink slots
         self.reaction_store = ha_events.ReactionStore(self.config_path.with_name("reactions.json"))
         self.reaction_runner = reactions.ReactionRunner(ReactionAdapter(self))
@@ -1545,13 +1559,20 @@ class Controller:
             raise ApiError(404, "No such mapping session (it may have timed out).")
         return slot
 
-    def blinkmap_start(self, view):
+    def blinkmap_start(self, view, groups=None, symbol_ms=None):
+        """Start a grouped blink scan.  groups (1-8) / symbol_ms override the config for this scan."""
         if view not in VIEWS:
             raise ApiError(400, f"view must be one of {VIEWS}")
         cfg = self.get_config()
-        kw = {"symbol_ms": float(cfg.get("blink_symbol_ms", 100)), "repeats": int(cfg.get("blink_repeats", 3))}
+        g = cfg.get("blink_groups", 4) if groups is None else groups
+        sym = cfg.get("blink_symbol_ms", 133) if symbol_ms is None else symbol_ms
+        kw = {"symbol_ms": _num(sym, "symbol_ms", 50, 400),
+              "repeats": int(cfg.get("blink_repeats", 3)),
+              "pilot_symbols": int(cfg.get("blink_pilot_symbols", 8)),
+              "groups": _num(g, "groups", 1, blinkmap.MAX_GROUPS, int)}
         _, sched = self._blink_open("blink", view, kw)
         sched["view"] = view
+        sched["total_ms"] = blinkmap.total_ms(sched)
         return sched
 
     def blinkmap_finish(self, body):
@@ -1562,12 +1583,31 @@ class Controller:
         if not isinstance(body.get("tracks"), list):
             raise ApiError(400, "tracks must be a list")
         payload = dict(body, view=view)
+        images = {"frame": self._b64_bytes(body.get("frame_jpg_b64")),
+                  "dark": self._b64_bytes(body.get("dark_png_b64"))}
+        min_frac = float(self.get_config().get("blink_min_frac", blinkmap.MIN_SAVE_FRAC))
         try:
-            res = slot["session"].finish(payload, self.captures_dir)
+            res = slot["session"].finish(payload, self.captures_dir, images=images,
+                                         min_frac=min_frac, keep=bool(body.get("keep")))
         except (KeyError, TypeError, ValueError) as e:
             raise ApiError(400, f"bad tracks: {e}")
+        if res.get("saved"):
+            self._blink_pending.pop(view, None)
+        elif slot["session"].pending:
+            self._blink_pending[view] = slot["session"].pending
         self.stop()
         return res
+
+    def blinkmap_keep(self, view):
+        """Save the rows of the last blink scan of `view` that was not saved (too few found)."""
+        if view not in VIEWS:
+            raise ApiError(400, f"view must be one of {VIEWS}")
+        p = self._blink_pending.pop(view, None)
+        if not p:
+            raise ApiError(404, "Nothing to keep - scan this side again.")
+        blinkmap.write_rows_csv(p["rows"], view, self.captures_dir, p["frame_w"], p["frame_h"])
+        return {"found": len(p["rows"]), "total": sum(int(n["count"]) for n in self.get_config()["nodes"]),
+                "saved": True, "view": view}
 
     def blinkmap_cancel(self):
         with self._pm_lock:
@@ -1579,7 +1619,9 @@ class Controller:
 
     def walk_start(self):
         cfg = self.get_config()
-        kw = {"symbol_ms": float(cfg.get("blink_symbol_ms", 100)), "repeats": 1, "loop": True}
+        # walk-around is a continuous loop of ONE code repeat: always G=1 (a grouped loop would make the
+        # period G times longer and each phone window would only see one group)
+        kw = {"symbol_ms": float(cfg.get("blink_symbol_ms", 133)), "repeats": 1, "loop": True, "groups": 1}
         slot, sched = self._blink_open("walk", None, kw)
         sched["walk"] = True
         return sched
@@ -1983,6 +2025,26 @@ class Controller:
             return keep
 
     # ---- Claude: capture check ---------------------------------------------------------
+    @staticmethod
+    def _spatial_stats(stats, xy, W, H):
+        """Where the detections sit (outside-the-main-cluster fraction, bbox as a fraction of the frame)."""
+        pts = np.asarray(xy, float).reshape(-1, 2)
+        if not len(pts):
+            return stats
+        med = np.median(pts, axis=0)
+        d = np.hypot(*(pts - med).T)
+        mad = np.median(np.abs(d - np.median(d)))
+        diag = float(np.hypot(W, H)) if W and H else float(np.ptp(pts, axis=0).max())
+        limit = max(np.median(d) + 3 * 1.4826 * mad, 0.05 * diag)
+        stats["detected_outside_main_cluster_fraction"] = round(float((d > limit).mean()), 3)
+        if W and H:
+            stats["image_size_px"] = [int(W), int(H)]
+            lo, hi = pts.min(axis=0), pts.max(axis=0)
+            stats["detections_bbox_fraction_of_frame"] = {
+                "x": [round(float(lo[0] / W), 2), round(float(hi[0] / W), 2)],
+                "y": [round(float(lo[1] / H), 2), round(float(hi[1] / H), 2)]}
+        return stats
+
     def capture_stats(self, view, threshold):
         """Numbers about <view>.csv that help judge a capture (also sent to Claude)."""
         import csv
@@ -2006,44 +2068,75 @@ class Controller:
                                                      round(float(np.median(dp)), 1),
                                                      round(float(dp.max()), 1)]
             stats["detected_weak_fraction"] = round(float((dp < threshold * 1.5).mean()), 3)
-            pts = xy[det]
-            med = np.median(pts, axis=0)
-            d = np.hypot(*(pts - med).T)
-            mad = np.median(np.abs(d - np.median(d)))
-            diag = float(np.hypot(W, H)) if W and H else float(np.ptp(pts, axis=0).max())
-            limit = max(np.median(d) + 3 * 1.4826 * mad, 0.05 * diag)
-            stats["detected_outside_main_cluster_fraction"] = round(float((d > limit).mean()), 3)
-            if W and H:
-                stats["image_size_px"] = [int(W), int(H)]
-                lo, hi = pts.min(axis=0), pts.max(axis=0)
-                stats["detections_bbox_fraction_of_frame"] = {
-                    "x": [round(float(lo[0] / W), 2), round(float(hi[0] / W), 2)],
-                    "y": [round(float(lo[1] / H), 2), round(float(hi[1] / H), 2)]}
+            self._spatial_stats(stats, xy[det], W, H)
+        return stats
+
+    def blink_stats(self, view):
+        """Stats of the latest blink scan of `view` from captures/blink_<view>_debug.json."""
+        dbg = json.loads((self.captures_dir / f"blink_{view}_debug.json").read_text())
+        tr = dbg.get("tracks") or []
+        W, H = dbg.get("frame_w") or 0, dbg.get("frame_h") or 0
+        ok = [(t["x"], t["y"]) for t in tr if t.get("index") is not None]
+        bad = [(t["x"], t["y"]) for t in tr if t.get("index") is None]
+        sch = dbg.get("schedule") or {}
+        total = int(dbg.get("total") or 0)
+        found = int(dbg.get("found") or 0)
+        stats = {"method": "blink", "view": view, "leds_total": total, "leds_decoded": found,
+                 "decoded_fraction": round(found / total, 3) if total else 0.0,
+                 "saved_as_capture": bool(dbg.get("saved")), "reason": dbg.get("reason"),
+                 "failed_candidates": len(bad),
+                 "schedule": {k: sch.get(k) for k in ("groups", "symbol_ms", "repeats", "pilot_symbols", "bits")},
+                 "groups": [{k: g.get(k) for k in ("group", "candidates", "tracks", "decoded", "refine_ms")}
+                            for g in dbg.get("groups") or []],
+                 "decode": {k: v for k, v in (dbg.get("decode") or {}).items()
+                            if isinstance(v, (int, float))},
+                 "camera": (dbg.get("client") or {}).get("camera"),
+                 "client": {k: v for k, v in (dbg.get("client") or {}).items()
+                            if k in ("width", "height", "fps", "full_res_sampling", "fell_back", "notes")}}
+        if ok:
+            self._spatial_stats(stats, ok, W, H)
         return stats
 
     def check_capture(self, view):
         if view not in VIEWS:
             raise ApiError(400, f"view must be one of {VIEWS}")
-        overlay = self.captures_dir / f"{view}_overlay.png"
-        if not overlay.exists() or not (self.captures_dir / f"{view}.csv").exists():
+        cap = self.captures_dir
+        overlay, frame = cap / f"{view}_overlay.png", cap / f"{view}_frame.jpg"
+        csvp, dbg = cap / f"{view}.csv", cap / f"blink_{view}_debug.json"
+        # a blink scan newer than (or without) the csv is what the user wants checked, saved or not
+        blink = dbg.exists() and (not csvp.exists() or dbg.stat().st_mtime >= csvp.stat().st_mtime - 2)
+        if not blink and (not overlay.exists() or not csvp.exists()):
+            raise ApiError(404, f"No capture of '{view}' yet.")
+        if blink and not overlay.exists() and not frame.exists():
             raise ApiError(404, f"No capture of '{view}' yet.")
         key, model = self._llm_creds()
-        img = cv2.imread(str(overlay))
-        if img is None:
-            raise ApiError(500, f"Could not read {overlay.name}.")
-        h, w = img.shape[:2]
-        if max(h, w) > 1024:
-            k = 1024.0 / max(h, w)
-            img = cv2.resize(img, (int(round(w * k)), int(round(h * k))), interpolation=cv2.INTER_AREA)
-        ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 85])
-        if not ok:
-            raise ApiError(500, "Could not encode the overlay image.")
+
+        def jpeg(path):
+            img = cv2.imread(str(path))
+            if img is None:
+                raise ApiError(500, f"Could not read {path.name}.")
+            h, w = img.shape[:2]
+            if max(h, w) > 1024:
+                k = 1024.0 / max(h, w)
+                img = cv2.resize(img, (int(round(w * k)), int(round(h * k))), interpolation=cv2.INTER_AREA)
+            ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 85])
+            if not ok:
+                raise ApiError(500, f"Could not encode {path.name}.")
+            return buf.tobytes()
         try:
-            stats = self.capture_stats(view, float(self.get_config()["threshold"]))
+            if blink:
+                stats = self.blink_stats(view)
+            else:
+                stats = self.capture_stats(view, float(self.get_config()["threshold"]))
         except (OSError, ValueError, KeyError) as e:
-            raise ApiError(500, f"Could not read {view}.csv: {e}")
+            raise ApiError(500, f"Could not read the {view} scan data: {e}")
+        main = overlay if overlay.exists() else frame
+        extra = [jpeg(frame)] if blink and frame.exists() and main is overlay else []
         try:
-            verdict = llm.check_capture(buf.tobytes(), stats, key, model)
+            if extra:
+                verdict = llm.check_capture(jpeg(main), stats, key, model, extra_images=extra)
+            else:
+                verdict = llm.check_capture(jpeg(main), stats, key, model)
         except llm.LLMError as e:
             raise ApiError(502, str(e))
         verdict["view"], verdict["stats"] = view, stats
@@ -2403,7 +2496,11 @@ def create_app(config_path=None, captures_dir=None, coords_path=None, background
 
     @app.post("/api/blinkmap/start")
     def blinkmap_start(body: dict = Body(...)):
-        return ctl.blinkmap_start(body.get("view"))
+        return ctl.blinkmap_start(body.get("view"), body.get("groups"), body.get("symbol_ms"))
+
+    @app.post("/api/blinkmap/keep")
+    def blinkmap_keep(body: dict = Body(...)):
+        return ctl.blinkmap_keep(body.get("view"))
 
     @app.post("/api/blinkmap/finish")
     def blinkmap_finish(body: dict = Body(...)):

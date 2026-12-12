@@ -115,7 +115,7 @@
     <div class="card">
       <h2>2. How do you want to scan?</h2>
       <div class="choice modes3">
-        <button id="chBlink" type="button" data-mode="blink"><b>Blink scan <em>(fastest)</em></b><small>Every light blinks its own number at once. About 10 seconds a side.</small></button>
+        <button id="chBlink" type="button" data-mode="blink"><b>Blink scan <em>(fastest)</em></b><small>The lights blink their own numbers in a few interleaved groups. About 35 seconds a side.</small></button>
         <button id="chWalk" type="button" data-mode="walk"><b>Walk-around</b><small>Walk once around the tree filming it. Uses the compass.</small></button>
         <button id="chClassic" type="button" data-mode="classic"><b>Classic</b><small>One light colour at a time. Phone or DroidCam. Slowest.</small></button>
       </div>
@@ -180,6 +180,11 @@
           <video id="camVideo" playsinline muted autoplay></video>
           <canvas id="camOverlay"></canvas>
           <div id="camMsg" class="vidmsg">Camera is off</div>
+        </div>
+        <div id="lensBox" class="lensbox" hidden>
+          <label>Lens <select id="lensSel"></select></label>
+          <span id="camInfo" class="muted"></span>
+          <p class="hint">Ultra Wide fits the whole tree when you're close.</p>
         </div>
       </div>
       <div id="droidView" hidden>

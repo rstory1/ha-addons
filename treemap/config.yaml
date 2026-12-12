@@ -1,6 +1,6 @@
 name: Tree Lights
 slug: treemap
-version: "0.3.0"
+version: "0.3.1"
 description: Camera-map a WLED Christmas tree and run effects / Claude scenes on it.
 url: https://github.com/rstory1/ha-addons
 arch:

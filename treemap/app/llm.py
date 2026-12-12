@@ -236,13 +236,22 @@ Reply with ONLY one JSON object, no prose:
 "good" = fine to solve, "usable" = minor problems the solver can probably tolerate, "redo" = recapture before solving. Keep issues and tips short and concrete; use empty lists when there are none."""
 
 
-def check_capture(image_jpeg, stats, api_key, model=None):
-    """Send the overlay JPEG (bytes) + stats dict to Claude; return the verdict dict."""
+BLINK_SYSTEM = """
+
+This capture was made with BLINK CODES instead of one-at-a-time lighting: the LEDs are split into interleaved groups (LED i is in group i % groups); each group in turn blinked its own ID numbers while the others stayed dark, and the phone decoded the pulses. In the overlay, a green dot with a number is a decoded LED (the number is its index along the string); a small orange ring is a candidate blob that failed to decode. An optional second image is a raw phone frame with some LEDs lit. stats.groups gives candidates and decoded counts per group; stats.decode counts why tracks failed (low contrast, no sync, parity failure, duplicate IDs). Judge: are decoded dots spread over the whole visible tree or only part of it (for example only the bright lower part)? Are there many orange rings (blur, neighbours too close, camera too far, too dark or saturated)? Is the resolution/lens suitable? stats.saved_as_capture=false means the scan found too few LEDs and the previous scan was kept. Give concrete tips (distance, lens, darkness, hold still)."""
+
+
+def check_capture(image_jpeg, stats, api_key, model=None, extra_images=()):
+    """Send the overlay JPEG (bytes) + stats dict (+ optional extra JPEGs) to Claude; return the verdict dict."""
     b64 = base64.standard_b64encode(image_jpeg).decode()
-    content = [{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": b64}},
-               {"type": "text", "text": "Capture statistics:\n" + json.dumps(stats, indent=1)
-                + "\n\nReview this capture and answer with the JSON verdict."}]
-    text = call_claude(api_key, model, CHECK_SYSTEM, [{"role": "user", "content": content}],
+    content = [{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": b64}}]
+    for extra in extra_images or ():
+        content.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
+                                                    "data": base64.standard_b64encode(extra).decode()}})
+    content.append({"type": "text", "text": "Capture statistics:\n" + json.dumps(stats, indent=1)
+                    + "\n\nReview this capture and answer with the JSON verdict."})
+    system = CHECK_SYSTEM + (BLINK_SYSTEM if isinstance(stats, dict) and stats.get("method") == "blink" else "")
+    text = call_claude(api_key, model, system, [{"role": "user", "content": content}],
                        max_tokens=800)
     try:
         obj = extract_json(text)

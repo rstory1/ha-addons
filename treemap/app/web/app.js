@@ -632,15 +632,32 @@ function syncResources() {
   if (wantStream && !img.getAttribute("src")) img.src = "stream.mjpg?" + Date.now();
   if (window.Tree3D && currentTab !== "play" && !(onMap && wiz.step === 5)) window.Tree3D.destroy();
 }
-let camStarting = false, camFailed = false;
+let camStarting = false, camFailed = false, nextLens = null;
+/* lens picker: shared by classic, blink and walk modes (MapCam.open does the work) */
+function renderLens(info) {
+  const box = $("lensBox"), sel = $("lensSel");
+  if (!info) { box.hidden = true; return; }
+  const cams = (info.cameras || []).filter((c) => c.deviceId);
+  box.hidden = false;
+  sel.innerHTML = cams.map((c) => `<option value="${esc(c.deviceId)}"${c.deviceId === info.deviceId ? " selected" : ""}>${esc(c.name)}</option>`).join("");
+  sel.hidden = cams.length < 2; sel.disabled = scanning || walking;
+  $("camInfo").textContent = info.desc || "";
+}
+$("lensSel").onchange = () => {
+  if (scanning || walking) return;
+  nextLens = $("lensSel").value;
+  window.MapCam.close(); camOn = false; camFailed = false; startCamera();
+};
 async function startCamera() {
   if (camStarting || camOn) return;
   camStarting = true; camFailed = false;
   $("camMsg").hidden = false; $("camMsg").textContent = "Starting camera...";
   try {
-    const info = await window.MapCam.open($("camVideo"), { facingMode: "environment" });
+    const info = await window.MapCam.open($("camVideo"), Object.assign({ facingMode: "environment" }, nextLens ? { deviceId: nextLens } : {}));
+    nextLens = null;
     camOn = true; $("camMsg").hidden = true; $("btnCam").hidden = true;
     $("camVideo").dataset.size = info.width + "x" + info.height;
+    renderLens(info);
     if (currentTab !== "map" || wiz.step !== 3) stopCamera();
   } catch (e) {
     camFailed = true; camOn = false;
@@ -650,6 +667,7 @@ async function startCamera() {
 }
 function stopCamera() {
   if (window.MapCam) window.MapCam.close();
+  renderLens(null);
   camOn = false; $("camMsg").hidden = false; $("camMsg").textContent = "Camera is off";
   if (CAM_MODES.includes(wiz.mode)) $("btnCam").hidden = false;
 }
@@ -658,12 +676,14 @@ $("btnCam").onclick = () => { camFailed = false; startCamera(); };
 function setScanUi(busy) {
   scanning = busy;
   $("btnScan").disabled = busy; $("btnStop").disabled = !busy; $("btnCam").disabled = busy;
+  $("lensSel").disabled = busy;
   $("step3Next").disabled = busy;
 }
 function nextView() { return VIEWS.find((v) => !(ST && ST.views[v] && ST.views[v].exists) && v !== wiz.view); }
 $("btnScan").onclick = async () => {
   const v = wiz.view, ex = ST && ST.views && ST.views[v] && ST.views[v].exists;
-  if (ex && !(await askConfirm("Overwrite capture?", `A '${v}' capture already exists. Scan it again?`, "Rescan", false))) return;
+  if (ex && wiz.mode !== "blink" && !(await askConfirm("Overwrite capture?", `A '${v}' capture already exists. Scan it again?`, "Rescan", false))) return;
+  if (ex && wiz.mode === "blink" && !(await askConfirm("Rescan?", `A '${v}' capture already exists. It is only replaced if the new scan finds at least 35% of the lights (one side usually shows about half).`, "Rescan", false))) return;
   $("scanResult").textContent = "";
   if (wiz.mode === "phone") return scanPhone(v);
   if (wiz.mode === "blink") return scanBlink(v);
@@ -704,8 +724,8 @@ async function scanPhone(v) {
   } finally { abortCtl = null; setScanUi(false); renderViewPick(); }
 }
 
-const BLINK_PHASES = { sync: "Syncing clock...", pilot: "Finding the lights...", candidates: "Locked on", sampling: "Reading the blink codes...", upload: "Decoding...", done: "Done" };
-async function scanBlink(v) {
+const BLINK_PHASES = { sync: "Syncing clock...", pilot: "Finding the lights...", refine: "Finding the lights...", candidates: "Locked on", sampling: "Reading the blink codes...", upload: "Decoding...", done: "Done" };
+async function scanBlink(v, keep) {
   if (!window.isSecureContext) { toast("The phone camera needs the HTTPS address."); return; }
   if (!camOn) { camFailed = false; await startCamera(); if (!camOn) return; }
   const wrap = {
@@ -718,18 +738,32 @@ async function scanBlink(v) {
   const ov = $("camOverlay"); ov.getContext("2d").clearRect(0, 0, ov.width, ov.height);
   $("progBar").style.width = "0%"; $("progText").textContent = "Starting...";
   try {
-    const r = await window.BlinkCam.run({ view: v, api: wrap, video: $("camVideo"), overlayCanvas: ov, signal: abortCtl.signal,
+    const r = await window.BlinkCam.run({ view: v, api: wrap, video: $("camVideo"), overlayCanvas: ov, signal: abortCtl.signal, keep: !!keep,
       onProgress: (p) => {
-        const base = { sync: 0, pilot: 0.05, candidates: 0.2, sampling: 0.2, upload: 0.95, done: 1 }[p.phase] || 0, span = p.phase === "pilot" ? 0.15 : p.phase === "sampling" ? 0.75 : 0;
-        $("progBar").style.width = (100 * (base + span * (p.frac || 0))).toFixed(1) + "%";
-        $("progText").textContent = (BLINK_PHASES[p.phase] || p.phase) + (p.candidates ? ` (${p.candidates} candidates)` : "");
+        if (p.phase === "note") { toast(p.note); return; }
+        $("progBar").style.width = (100 * (p.phase === "sync" ? 0 : p.phase === "done" || p.phase === "upload" ? 1 : (p.frac || 0))).toFixed(1) + "%";
+        const grp = p.groups > 1 && p.group != null ? ` (group ${p.group + 1}/${p.groups})` : "";
+        $("progText").textContent = (BLINK_PHASES[p.phase] || p.phase) + grp + (p.candidates ? ` - ${p.candidates} lights` : "");
       } });
     $("progBar").style.width = "100%";
     $("progText").textContent = `Done in ${Math.round(r.ms / 1000)} s`;
-    const ok = r.found / Math.max(1, r.total) > 0.6;
-    $("scanResult").innerHTML = `Found ${r.found}/${r.total} <span class="${ok ? "good" : "warn"}">${ok ? "&#10003;" : "- low, try again"}</span>`;
+    if (r.saved === false) {
+      $("scanResult").innerHTML = `<span class="warn">${esc(r.reason || `Only ${r.found}/${r.total} found; kept your previous scan`)}</span>`
+        + `<div class="scanactions"><button id="blinkRetry" class="small secondary" type="button">Retry</button>`
+        + `<button id="blinkKeep" class="small secondary" type="button">Keep anyway</button></div>`;
+      $("blinkRetry").onclick = () => { $("scanResult").textContent = ""; scanBlink(v); };
+      $("blinkKeep").onclick = () => run(async () => {
+        const k = await api("api/blinkmap/keep", "POST", { view: v });
+        $("scanResult").innerHTML = `Kept ${k.found}/${k.total} <span class="warn">- low</span>`;
+        await pollStatus(); renderViewPick();
+      });
+    } else {
+      const ok = r.found / Math.max(1, r.total) > 0.6;
+      $("scanResult").innerHTML = `Found ${r.found}/${r.total} <span class="${ok ? "good" : "warn"}">${ok ? "&#10003;" : "- low, try again"}</span>`;
+      const nx = nextView(); if (nx) { wiz.view = nx; renderViewPick(); saveWiz(); }
+    }
+    if (r.notes && r.notes.length) $("scanResult").insertAdjacentHTML("beforeend", `<div class="muted">${esc(r.notes.join(" "))}</div>`);
     await pollStatus();
-    const nx = nextView(); if (nx) { wiz.view = nx; renderViewPick(); saveWiz(); }
   } catch (e) {
     if (e && e.name === "AbortError") { $("progText").textContent = "Stopped"; }
     else { $("progText").textContent = "Scan failed"; toast(friendly(e), "err"); }

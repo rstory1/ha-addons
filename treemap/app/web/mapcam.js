@@ -240,14 +240,125 @@
     }, Promise.resolve()).then(function () { return locked; });
   }
 
+  // ------------------------------------------------------------------ lenses + resolution
+  var LENS_KEY = 'treemap.lens';
+  var QUALITY_4K = [3840, 2160], QUALITY_1080 = [1920, 1080];
+
+  /** Friendly kind of a camera label.  iPhone Safari: "Back Camera" (wide 1x), "Back Ultra Wide Camera",
+   *  "Back Telephoto Camera", "Back Dual Wide Camera"/"Back Dual Camera"/"Back Triple Camera" (virtual:
+   *  they switch lenses by zoom, which would break a scan), "Front Camera". */
+  function classifyCamera(label) {
+    var l = String(label || '').toLowerCase();
+    if (/lidar|depth|truedepth|desk view|infrared|\bir\b/.test(l)) return { kind: 'skip', name: label };
+    if (/front|user|facetime/.test(l)) return { kind: 'front', name: 'Front' };
+    if (/dual|triple|quad/.test(l)) return { kind: 'virtual', name: 'Auto (' + String(label).replace(/^back\s+/i, '').replace(/\s*camera$/i, '') + ', switches lenses)' };
+    if (/ultra/.test(l)) return { kind: 'ultra', name: 'Ultra Wide (0.5x)' };
+    if (/tele/.test(l)) return { kind: 'tele', name: 'Telephoto' };
+    if (/back|rear|environment|wide/.test(l)) return { kind: 'wide', name: 'Wide (1x)' };
+    return { kind: 'other', name: label || 'Camera' };
+  }
+
+  /** videoinput devices -> [{deviceId,label,kind,name}] (depth / lidar cameras dropped); labels need permission. */
+  function listCameras() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return Promise.resolve([]);
+    return navigator.mediaDevices.enumerateDevices().then(function (devs) {
+      var out = [];
+      devs.forEach(function (d) {
+        if (d.kind !== 'videoinput') return;
+        var c = classifyCamera(d.label);
+        if (c.kind === 'skip') return;
+        out.push({ deviceId: d.deviceId, label: d.label || '', kind: c.kind, name: c.name });
+      });
+      return out;
+    });
+  }
+
+  /** Which camera to open: the remembered one if still present, else the plain main wide back camera
+   *  (never a virtual dual/triple camera: it switches lenses mid-scan), else any non-virtual back lens,
+   *  else a virtual one, else the first. */
+  function pickDefault(cams, savedId) {
+    if (!cams || !cams.length) return null;
+    var i;
+    if (savedId) for (i = 0; i < cams.length; i++) if (cams[i].deviceId === savedId) return cams[i];
+    var order = ['wide', 'other', 'ultra', 'tele', 'virtual', 'front'];
+    for (var k = 0; k < order.length; k++) {
+      var hit = cams.filter(function (c) { return c.kind === order[k]; });
+      if (hit.length) {
+        if (order[k] === 'wide') {
+          var exact = hit.filter(function (c) { return /^back camera$/i.test(c.label.trim()); });
+          if (exact.length) return exact[0];
+        }
+        return hit[0];
+      }
+    }
+    return cams[0];
+  }
+
+  function savedLens() { try { return localStorage.getItem(LENS_KEY) || null; } catch (e) { return null; } }
+  function saveLens(id) { try { if (id) localStorage.setItem(LENS_KEY, id); else localStorage.removeItem(LENS_KEY); } catch (e) { /* private mode */ } }
+
+  /** Largest [w,h] (landscape) a track supports, capped at maxLong; 4K if available, else 1080p. */
+  function targetResolution(caps, maxLong) {
+    var cw = caps && caps.width && caps.width.max, ch = caps && caps.height && caps.height.max;
+    var long = Math.max(cw || 0, ch || 0), short = Math.min(cw || 0, ch || 0), t;
+    if (!long) t = QUALITY_4K.slice();                   // capabilities unknown: ask for 4K, take what comes
+    else if (long >= 3840 && short >= 2160) t = QUALITY_4K.slice();
+    else if (long >= 1920 && short >= 1080) t = QUALITY_1080.slice();
+    else t = [long, short];
+    if (maxLong && t[0] > maxLong) t = maxLong <= 1920 ? QUALITY_1080.slice() : [maxLong, Math.round(maxLong * 9 / 16)];
+    return t;
+  }
+
+  /** Apply constraints, with the long side on the video's own orientation (portrait phones report 2160x3840). */
+  function applyRes(track, videoEl, wh) {
+    var portrait = videoEl && videoEl.videoHeight > videoEl.videoWidth, W = portrait ? wh[1] : wh[0], H = portrait ? wh[0] : wh[1];
+    return track.applyConstraints({ width: { ideal: W }, height: { ideal: H }, frameRate: { ideal: 30 } });
+  }
+  function waitSize(videoEl, was, ms) {
+    return new Promise(function (res) {
+      var t0 = Date.now();
+      (function poll() {
+        if ((videoEl.videoWidth && videoEl.videoWidth + 'x' + videoEl.videoHeight !== was) || Date.now() - t0 > ms) return res();
+        setTimeout(poll, 60);
+      })();
+    });
+  }
+
+  function gum(videoConstraints) {
+    return navigator.mediaDevices.getUserMedia({ audio: false, video: videoConstraints });
+  }
+  function baseVideo(opts) {
+    var big = opts.maxLong && opts.maxLong <= 1920 ? QUALITY_1080 : QUALITY_4K;
+    return { width: { ideal: opts.width || big[0] }, height: { ideal: opts.height || big[1] }, frameRate: { ideal: 30 } };
+  }
+
+  var current = null;      // {deviceId,label,kind,name,width,height,desc,cameras}
+
   function open(videoEl, opts) {
     opts = opts || {};
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia)
       return Promise.reject(new Error('Camera needs HTTPS (or localhost): getUserMedia is unavailable on this page.'));
     close();
-    var c = { audio: false, video: { facingMode: { ideal: opts.facingMode || 'environment' },
-      width: { ideal: opts.width || 1280 }, height: { ideal: opts.height || 720 }, frameRate: { ideal: 30 } } };
-    return navigator.mediaDevices.getUserMedia(c).then(function (stream) {
+    var wanted = opts.deviceId || savedLens(), cams = [];
+    function withDevice(id) { var v = baseVideo(opts); v.deviceId = { exact: id }; return v; }
+    function envVideo() { var v = baseVideo(opts); v.facingMode = { ideal: opts.facingMode || 'environment' }; return v; }
+    function trackId(stream) { var t = stream.getVideoTracks()[0], st = t && t.getSettings ? t.getSettings() : {}; return st.deviceId || null; }
+    function stopStream(stream) { stream.getTracks().forEach(function (t) { t.stop(); }); }
+
+    var first = wanted ? gum(withDevice(wanted)).catch(function () { wanted = null; return gum(envVideo()); }) : gum(envVideo());
+    return first.then(function (stream) {
+      return listCameras().then(function (list) {            // labels are only filled in after permission
+        cams = list;
+        var want = opts.deviceId || (wanted && cams.some(function (c) { return c.deviceId === wanted; }) ? wanted : null);
+        var pick = pickDefault(cams, want), cur = trackId(stream);
+        if (pick && pick.deviceId && pick.deviceId !== cur) {
+          // not on the lens we want (auto-picked virtual/default or user choice): reopen on it
+          return gum(withDevice(pick.deviceId)).then(function (s2) { stopStream(stream); return s2; },
+            function () { return stream; });
+        }
+        return stream;
+      });
+    }).then(function (stream) {
       videoEl.setAttribute('playsinline', ''); videoEl.playsInline = true; videoEl.muted = true;
       videoEl.srcObject = stream;
       state.stream = stream; state.video = videoEl; state.track = stream.getVideoTracks()[0];
@@ -257,14 +368,43 @@
         if (videoEl.videoWidth) return res();
         videoEl.addEventListener('loadedmetadata', function () { res(); }, { once: true });
       });
-    }).then(function () { return sleep(opts.warmupMs == null ? 700 : opts.warmupMs); })  // let auto-exposure settle
+    }).then(function () {
+      // max resolution this lens supports (4K, else 1080p); fall back gracefully
+      var tr = state.track, caps = tr.getCapabilities ? tr.getCapabilities() : {};
+      var want = targetResolution(caps, opts.maxLong), was = videoEl.videoWidth + 'x' + videoEl.videoHeight;
+      var have = Math.max(videoEl.videoWidth, videoEl.videoHeight);
+      if (have >= want[0] || !tr.applyConstraints) return;
+      return applyRes(tr, videoEl, want).then(function () { return waitSize(videoEl, was, 1500); }, function () {
+        if (want[0] > 1920) return applyRes(tr, videoEl, QUALITY_1080).then(function () { return waitSize(videoEl, was, 1500); }, function () {});
+      });
+    }).then(function () { return listCameras().then(function (l) { if (l.length) cams = l; }); })   // labels certain now
+      .then(function () { return sleep(opts.warmupMs == null ? 700 : opts.warmupMs); })  // let auto-exposure settle
       .then(function () { return opts.lock === false ? {} : lockCamera(state.track); })
       .then(function (locked) {
-        return { width: videoEl.videoWidth, height: videoEl.videoHeight, locked: locked };
+        var st = state.track.getSettings ? state.track.getSettings() : {}, id = st.deviceId || null;
+        var cam = cams.filter(function (c) { return c.deviceId === id; })[0] || { deviceId: id, label: st.label || '', kind: 'other', name: 'Camera' };
+        if (opts.deviceId) saveLens(opts.deviceId);
+        var W = videoEl.videoWidth, H = videoEl.videoHeight;
+        current = { deviceId: id, label: cam.label, kind: cam.kind, name: cam.name, width: W, height: H, cameras: cams,
+                    desc: W + '×' + H + ' · ' + cam.name };
+        return { width: W, height: H, locked: locked, deviceId: id, label: cam.label, kind: cam.kind, name: cam.name,
+                 cameras: cams, desc: current.desc };
       });
   }
 
+  /** Cap the resolution (e.g. 1920 -> 1080p) on the open camera without reopening it.  Resolves {width,height}. */
+  function limitResolution(maxLong) {
+    var tr = state.track, v = state.video;
+    if (!tr || !v) return Promise.reject(new Error('Camera is not open'));
+    var was = v.videoWidth + 'x' + v.videoHeight, want = maxLong <= 1920 ? QUALITY_1080 : [maxLong, Math.round(maxLong * 9 / 16)];
+    return applyRes(tr, v, want).catch(function () {}).then(function () { return waitSize(v, was, 1500); }).then(function () {
+      if (current) { current.width = v.videoWidth; current.height = v.videoHeight; current.desc = v.videoWidth + '×' + v.videoHeight + ' · ' + current.name; }
+      return { width: v.videoWidth, height: v.videoHeight };
+    });
+  }
+
   function close() {
+    current = null;
     if (state.stream) state.stream.getTracks().forEach(function (t) { t.stop(); });
     if (state.video) state.video.srcObject = null;
     state.stream = state.video = state.track = null;
@@ -361,7 +501,9 @@
   }
 
   root.MapCam = {
-    open: open, close: close, run: run,
+    open: open, close: close, run: run, listCameras: listCameras, classifyCamera: classifyCamera,
+    pickDefault: pickDefault, targetResolution: targetResolution, limitResolution: limitResolution,
+    savedLens: savedLens, saveLens: saveLens, current: function () { return current; },
     _internals: { averageFrames: averageFrames, blurPlane: blurPlane, buildMask: buildMask,
                   detectRgb: detectRgb, convexHull: convexHull }
   };
