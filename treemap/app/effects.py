@@ -193,15 +193,17 @@ def to_uint8(rgb, gamma, brightness, rgbw=False):
 def build_outputs(nodes, c, port, rgbw=False):
     """For each node: (coord rows feeding it, LED index per row, count, RealtimeUDP)."""
     outputs = []
-    for n in nodes:
+    last_on_ip = {n["ip"]: i for i, n in enumerate(nodes)}   # strands sharing a controller: show once
+    for i, n in enumerate(nodes):
+        start = int(n.get("start", 0))
         rows = np.where(c["node"] == n["name"])[0]
         if len(rows) == 0:
             print(f"warning: no coords for node {n['name']}")
         leds = c["index"][rows]
         keep = leds < n["count"]
         outputs.append((rows[keep], leds[keep], n["count"],
-                        wled.RealtimeDDP(n["ip"], n["count"], True) if (rgbw or n.get("rgbw"))
-                        else wled.RealtimeUDP(n["ip"], n["count"], port)))
+                        wled.RealtimeDDP(n["ip"], n["count"], True, start, last_on_ip[n["ip"]] == i) if (rgbw or n.get("rgbw"))
+                        else wled.RealtimeUDP(n["ip"], n["count"], port, start)))
     return outputs
 
 

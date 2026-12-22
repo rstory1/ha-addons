@@ -17,7 +17,8 @@ import scene
 API_URL = "https://api.anthropic.com/v1/messages"
 API_VERSION = "2023-06-01"
 DEFAULT_MODEL = "claude-sonnet-5-5"
-TIMEOUT_S = 60
+TIMEOUT_S = 180            # current models think before they answer
+MAX_TOKENS = 16000         # thinking counts against this too, so keep it well above the reply size
 
 
 class LLMError(Exception):
@@ -98,16 +99,22 @@ def _error_message(resp):
     return f"Claude API error (HTTP {s}). {detail}".strip()
 
 
-def call_claude(api_key, model, system, messages, max_tokens=2000):
-    """POST one Messages API request; return the concatenated text of the reply."""
+def call_claude(api_key, model, system, messages, max_tokens=MAX_TOKENS, effort=None):
+    """POST one Messages API request; return the concatenated text of the reply.
+    effort ("low"|"medium"|"high") is dropped automatically for models that do not support it."""
     if not api_key:
         raise LLMError("No Claude API key set. Add one in Setup > Claude.")
     payload = {"model": model or DEFAULT_MODEL, "max_tokens": max_tokens,
                "system": system, "messages": messages}
+    if effort:
+        payload["output_config"] = {"effort": effort}
     headers = {"x-api-key": api_key, "anthropic-version": API_VERSION,
                "content-type": "application/json"}
     try:
         resp = requests.post(API_URL, headers=headers, json=payload, timeout=TIMEOUT_S)
+        if resp.status_code == 400 and effort and "effort" in _error_message(resp):
+            payload.pop("output_config")
+            resp = requests.post(API_URL, headers=headers, json=payload, timeout=TIMEOUT_S)
     except requests.Timeout:
         raise LLMError(f"Claude API timed out after {TIMEOUT_S} s. Try again.")
     except requests.RequestException as e:
@@ -115,10 +122,15 @@ def call_claude(api_key, model, system, messages, max_tokens=2000):
     if resp.status_code != 200:
         raise LLMError(_error_message(resp), status=resp.status_code)
     try:
-        blocks = resp.json().get("content", [])
+        reply = resp.json()
+        blocks, stop = reply.get("content", []), reply.get("stop_reason")
         text = "".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text")
     except (ValueError, AttributeError):
         raise LLMError("Claude API returned a response that could not be read.")
+    if stop == "refusal":
+        raise LLMError("Claude declined this request. Try describing it differently.")
+    if stop == "max_tokens":
+        raise LLMError("Claude's answer was cut off (too long). Try again or simplify the request.")
     if not text.strip():
         raise LLMError("Claude API returned an empty reply.")
     return text
@@ -204,7 +216,7 @@ def generate_scene(prompt, api_key, model=None, previous_recipe=None):
     messages = [{"role": "user", "content": _scene_user_message(prompt[:1000], previous_recipe)}]
     last_problem = ""
     for attempt in (1, 2):
-        text = call_claude(api_key, model, SCENE_SYSTEM, messages, max_tokens=2000)
+        text = call_claude(api_key, model, SCENE_SYSTEM, messages, effort="medium")
         try:
             return scene.validate_recipe(extract_json(text))
         except ValueError as e:
@@ -252,7 +264,7 @@ def check_capture(image_jpeg, stats, api_key, model=None, extra_images=()):
                     + "\n\nReview this capture and answer with the JSON verdict."})
     system = CHECK_SYSTEM + (BLINK_SYSTEM if isinstance(stats, dict) and stats.get("method") == "blink" else "")
     text = call_claude(api_key, model, system, [{"role": "user", "content": content}],
-                       max_tokens=800)
+                       effort="low")
     try:
         obj = extract_json(text)
         if not isinstance(obj, dict):

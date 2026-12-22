@@ -45,8 +45,23 @@ def led_summary(info):
 # --------------------------------------------------------------------------
 # Realtime UDP (DNRGB)
 # --------------------------------------------------------------------------
-def build_dnrgb_packets(frame, timeout=TIMEOUT_S):
+def get_outputs(ip, timeout=2.5):
+    """[{start, count, reversed}] of the LED outputs configured in WLED (one per strand on a
+    multi-output controller), sorted by start. [] if WLED does not say (old version, PIN lock)."""
+    try:
+        r = _session.get(f"http://{ip}/json/cfg", timeout=timeout)
+        r.raise_for_status()
+        ins = r.json()["hw"]["led"]["ins"]
+        out = [{"start": int(o["start"]), "count": int(o["len"]), "reversed": bool(o.get("rev"))}
+               for o in ins if int(o.get("len") or 0) > 0]
+    except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError):
+        return []
+    return sorted(out, key=lambda o: o["start"])
+
+
+def build_dnrgb_packets(frame, timeout=TIMEOUT_S, first=0):
     """Split an (N,3) uint8 frame into DNRGB packets (list of bytes).
+    `first` = controller LED index of frame[0] (a strand that does not start at 0).
 
     Packet layout: [4, timeout, start_hi, start_lo, R, G, B, R, G, B, ...]
     """
@@ -56,22 +71,25 @@ def build_dnrgb_packets(frame, timeout=TIMEOUT_S):
     packets = []
     for start in range(0, len(frame), MAX_LEDS_PER_PACKET):
         chunk = frame[start:start + MAX_LEDS_PER_PACKET]
-        header = bytes([DNRGB, timeout, (start >> 8) & 0xFF, start & 0xFF])
+        pos = first + start
+        header = bytes([DNRGB, timeout, (pos >> 8) & 0xFF, pos & 0xFF])
         packets.append(header + chunk.tobytes())
     return packets
 
 
 class RealtimeUDP:
-    """Streams full frames to one WLED controller over UDP."""
+    """Streams frames for one strand (LEDs start..start+count-1 of a WLED controller) over UDP.
+    Only those LEDs are written, so several strands can share a controller."""
 
-    def __init__(self, ip, count, port=21324):
+    def __init__(self, ip, count, port=21324, start=0):
         self.addr = (ip, port)
         self.count = count
+        self.start = int(start)
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 
     def send(self, frame):
         """frame: uint8 array of shape (count, 3)."""
-        for pkt in build_dnrgb_packets(np.asarray(frame)[:, :3]):
+        for pkt in build_dnrgb_packets(np.asarray(frame)[:, :3], first=self.start):
             self.sock.sendto(pkt, self.addr)
 
     def blackout(self):
@@ -100,13 +118,17 @@ def rgb_to_rgbw(frame):
 
 class RealtimeDDP:
     """Streams full frames over DDP (UDP 4048). With rgbw=True each LED is sent as
-    R,G,B,W (DDP data type 0x1B), so WLED drives the real white LED."""
+    R,G,B,W (DDP data type 0x1B), so WLED drives the real white LED.
+    start: controller LED index of the strand's first LED. push: tell WLED to show the frame
+    after this strand; with several strands on one controller only the last one pushes."""
     PORT = 4048
     MAX_DATA = 1440
 
-    def __init__(self, ip, count, rgbw=True):
+    def __init__(self, ip, count, rgbw=True, start=0, push=True):
         self.addr = (ip, self.PORT)
         self.count = count
+        self.start = int(start)
+        self.push = bool(push)
         self.rgbw = rgbw
         self.seq = 0
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -120,12 +142,13 @@ class RealtimeDDP:
         dtype = 0x1B if self.rgbw else 0x0B          # RGBW 8-bit / RGB 8-bit
         step = self.MAX_DATA - (self.MAX_DATA % (4 if self.rgbw else 3))
         self.seq = (self.seq % 15) + 1
+        base = self.start * (4 if self.rgbw else 3)      # DDP offsets are in bytes
         out = []
         for off in range(0, len(data), step):
             chunk = data[off:off + step]
-            last = off + step >= len(data)
+            last = self.push and off + step >= len(data)
             flags = 0x40 | (0x01 if last else 0)        # version 1, push on last
-            hdr = bytes([flags, self.seq, dtype, 1]) + off.to_bytes(4, "big") + len(chunk).to_bytes(2, "big")
+            hdr = bytes([flags, self.seq, dtype, 1]) + (base + off).to_bytes(4, "big") + len(chunk).to_bytes(2, "big")
             out.append(hdr + chunk)
         return out
 

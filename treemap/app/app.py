@@ -123,8 +123,17 @@ def validate_config(raw, base):
             if name in seen:
                 raise ApiError(400, f"duplicate node name '{name}'")
             seen.add(name)
-            nodes.append({"name": name, "ip": ip,
-                          "count": _num(n.get("count"), f"node {name} count", 1, 5000, int)})
+            node = {"name": name, "ip": ip,
+                    "count": _num(n.get("count"), f"node {name} count", 1, 5000, int)}
+            start = _num(n.get("start") or 0, f"node {name} first LED", 0, 10000, int)
+            if start:                       # a further strand on the same controller
+                node["start"] = start
+            for o in nodes:
+                if o["ip"] == ip and start < o.get("start", 0) + o["count"] \
+                        and o.get("start", 0) < start + node["count"]:
+                    raise ApiError(400, f"nodes '{o['name']}' and '{name}' use the same LEDs of {ip} - "
+                                        "set 'First LED' of the second strand (e.g. 300)")
+            nodes.append(node)
         cfg["nodes"] = nodes
     if "camera_index" in raw:
         cam = raw["camera_index"]
@@ -867,18 +876,18 @@ class Controller:
 
     def _wled_power(self, on):
         """{"on": on} to every node via the WLED JSON API (parallel, failures ignored)."""
-        nodes = self.get_config()["nodes"]
-        if not nodes:
+        ips = list(dict.fromkeys(str(n["ip"]) for n in self.get_config()["nodes"]))
+        if not ips:
             return
 
-        def one(n):
+        def one(ip):
             try:
-                self.power_fn(str(n["ip"]), on)
+                self.power_fn(ip, on)
             except Exception as e:
-                print(f"WLED power {'on' if on else 'off'} {n.get('ip')}: {e}", flush=True)
+                print(f"WLED power {'on' if on else 'off'} {ip}: {e}", flush=True)
 
-        with ThreadPoolExecutor(max_workers=max(1, min(8, len(nodes)))) as ex:
-            list(ex.map(one, nodes))
+        with ThreadPoolExecutor(max_workers=min(8, len(ips))) as ex:
+            list(ex.map(one, ips))
 
     # ---- backup / restore ---------------------------------------------------------
     def _backup_paths(self):
@@ -1716,6 +1725,7 @@ class Controller:
         dist = self.get_config().get("camera_distance")
         try:
             res = walkaround.solve_walk(samples, verbose=False,
+                                        node_counts={n["name"]: n["count"] for n in self.get_config()["nodes"]},
                                         camera_distance=float(dist) if dist else None)
         except ValueError as e:
             raise ApiError(400, str(e))
@@ -1841,16 +1851,17 @@ class Controller:
         if solver not in (None, "", "default", "classic", "views"):
             raise ApiError(400, "solver must be 'classic' or 'views'")
         dist = float(self.get_config().get("camera_distance", 1.0))
+        counts = {n["name"]: n["count"] for n in self.get_config()["nodes"]}
         try:
             if solver == "views":       # joint N-view solver with fixed 90 degree angles
                 views = solve_3d.views_from_captures(self.captures_dir)
                 if not views:
                     raise FileNotFoundError("no captures")
                 res = solve_3d.solve_views(views, threshold, bool(mirror), verbose=False,
-                                           camera_distance=dist, fix_angles=True)
+                                           camera_distance=dist, fix_angles=True, node_counts=counts)
             else:
                 res = solve_3d.solve(self.captures_dir, threshold, bool(mirror), verbose=False,
-                                     camera_distance=dist)
+                                     camera_distance=dist, node_counts=counts)
         except FileNotFoundError:
             raise ApiError(400, "No captures yet - capture at least one view first.")
         solve_3d.write_csv(res, self.coords_path)
@@ -1888,6 +1899,12 @@ class Controller:
         cfg = self.get_config()
         nodes = nodes if isinstance(nodes, list) else cfg["nodes"]
 
+        def need(n):        # LEDs the controller must have for all its configured strands
+            with contextlib.suppress(TypeError, ValueError):
+                return max(int(m.get("start") or 0) + int(m.get("count") or 0)
+                           for m in nodes if m.get("ip") == n.get("ip"))
+            return n.get("count")
+
         def one(n):
             r = {"name": n.get("name"), "ip": n.get("ip"), "ok": False,
                  "configured_count": n.get("count")}
@@ -1896,7 +1913,8 @@ class Controller:
                 count, rgbw = wled.led_summary(info)
                 r.update(ok=True, version=info.get("ver"), count=count, rgbw=rgbw,
                          name_reported=info.get("name"),
-                         count_match=(count == n.get("count")))
+                         outputs=wled.get_outputs(str(n.get("ip"))),
+                         configured_count=need(n), count_match=(count == need(n)))
             except Exception as e:
                 r["error"] = f"{type(e).__name__}: {str(e)[:160]}"
             return r
@@ -2693,6 +2711,8 @@ def scan_wled(timeout=0.8):
 
     with ThreadPoolExecutor(max_workers=64) as ex:
         found = [d for d in ex.map(probe, hosts) if d]
+    for d in found:
+        d["outputs"] = wled.get_outputs(d["ip"], timeout=1.5)
     return sorted(found, key=lambda d: tuple(int(x) for x in d["ip"].split(".")))
 
 

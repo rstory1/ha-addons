@@ -101,8 +101,10 @@ class Lighter:
     def __init__(self, nodes, port, use_json):
         self.nodes = nodes
         self.use_json = use_json
+        if use_json and any(int(n.get("start", 0)) for n in nodes):
+            raise RuntimeError("strands that share a controller need UDP mode (no --json)")
         self.udp = [] if use_json else [
-            wled.RealtimeUDP(n["ip"], n["count"], port) for n in nodes]
+            wled.RealtimeUDP(n["ip"], n["count"], port, int(n.get("start", 0))) for n in nodes]
 
     def all_off(self):
         # In UDP mode WLED drops back to its own state 2 s after the last packet,
@@ -735,7 +737,8 @@ def main():
             count, rgbw = wled.led_summary(wled.get_info(n["ip"]))
         except Exception as e:
             sys.exit(f"Node {n['name']} ({n['ip']}) unreachable: {e}")
-        note = "" if count == n["count"] else f"  <-- WARNING config says {n['count']}"
+        need = max(int(m.get("start", 0)) + m["count"] for m in nodes if m["ip"] == n["ip"])
+        note = "" if count == need else f"  <-- WARNING config says {need}"
         print(f"Node {n['name']} {n['ip']}: WLED reports {count} LEDs, rgbw={rgbw}{note}")
 
     print("\nTips: dim the room lights as much as you can, and lock exposure / "

@@ -62,8 +62,15 @@ def read_frame_size(path):
 TOWARD_CAMERA = {"front": (0, -1), "right": (1, 0), "back": (0, 1), "left": (-1, 0)}
 
 
+def _apply_counts(node_names, node_count, node_counts):
+    """Strands known from the config keep their full length: LEDs past the last one a camera saw
+    are then filled in from their neighbours instead of missing from the map (= dark)."""
+    for nm in node_names:
+        node_count[nm] = max(node_count[nm], int((node_counts or {}).get(nm, 0)))
+
+
 def solve(capture_dir, threshold=40.0, mirror=False, verbose=True, smooth=True,
-          camera_distance=1.0):
+          camera_distance=1.0, node_counts=None):
     """Return a dict of arrays (one entry per LED, ordered by node then index):
     node, index, x, y, z, r, theta_deg, nviews, interp, fully_interp.
 
@@ -90,6 +97,7 @@ def solve(capture_dir, threshold=40.0, mirror=False, verbose=True, smooth=True,
                 node_names.append(node)
                 node_count[node] = 0
             node_count[node] = max(node_count[node], idx + 1)
+    _apply_counts(node_names, node_count, node_counts)
     offset, n_total = {}, 0
     for nm in node_names:
         offset[nm] = n_total
@@ -389,7 +397,8 @@ def _fill_and_smooth(X, Y, Z, segs, node_names, smooth, verbose):
 
 
 def solve_views(views, threshold=40.0, mirror=False, verbose=True, smooth=True,
-                camera_distance=None, fix_angles=False, iters=30, max_angle_dev=45.0):
+                camera_distance=None, fix_angles=False, iters=30, max_angle_dev=45.0,
+                node_counts=None):
     """Joint N-view solve at arbitrary (approximate) camera angles.
 
     views: list of {angle_deg (optional, approximate; ring convention of the module
@@ -415,11 +424,12 @@ def solve_views(views, threshold=40.0, mirror=False, verbose=True, smooth=True,
         # unknown camera distance (tree heights; 0 = orthographic): try a few, keep the
         # one whose model explains the detections best, then run it to convergence
         best = min(AUTO_DISTANCES, key=lambda d: solve_views(
-            views, threshold, mirror, False, False, d, fix_angles, 10, max_angle_dev)["sigma"])
+            views, threshold, mirror, False, False, d, fix_angles, 10, max_angle_dev,
+            node_counts)["sigma"])
         if verbose:
             print(f"  camera distance: {best} tree heights")
         return solve_views(views, threshold, mirror, verbose, smooth, best, fix_angles,
-                           iters, max_angle_dev)
+                           iters, max_angle_dev, node_counts)
 
     views = [v for v in views if v.get("rows")]
     if not views:
@@ -431,6 +441,7 @@ def solve_views(views, threshold=40.0, mirror=False, verbose=True, smooth=True,
                 node_names.append(r["node"])
                 node_count[r["node"]] = 0
             node_count[r["node"]] = max(node_count[r["node"]], int(r["index"]) + 1)
+    _apply_counts(node_names, node_count, node_counts)
     offset, n_total = {}, 0
     for nm in node_names:
         offset[nm] = n_total

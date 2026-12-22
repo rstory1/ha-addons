@@ -155,8 +155,8 @@ button.chip,.chip{padding:0 14px;min-height:44px;border-radius:99px;background:v
 .camgrid img{width:100%;border-radius:6px;display:block;margin-bottom:6px}
 .res{padding:8px 0;border-bottom:1px solid var(--line);font-size:14px}
 .res button{margin-left:6px}
-.node{display:grid;grid-template-columns:.7fr 1.6fr .9fr;gap:8px;margin-bottom:6px;align-items:end}
-.node .rm{grid-column:1/4;min-height:44px}
+.node{display:grid;grid-template-columns:.6fr 1.6fr .8fr .8fr;gap:8px;margin-bottom:6px;align-items:end}
+.node .rm{grid-column:1/5;min-height:44px}
 table{width:100%;border-collapse:collapse;font-size:13px;margin-top:10px}td,th{padding:6px 4px;text-align:right;border-bottom:1px solid var(--line)}th:first-child,td:first-child{text-align:left}
 .effgrid{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:12px}
 .effgrid button{min-height:56px;text-align:left;padding:8px 12px}

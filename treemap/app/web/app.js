@@ -77,6 +77,7 @@ let currentTab = "play", S = null, ST = null, cfg = null;
 let lib = { presets: [], playlists: [] };
 document.querySelectorAll("#tabs button").forEach((b) => b.onclick = () => selectTab(b.dataset.tab));
 function selectTab(name) {
+  let ready;                                        // settings: resolves once the form is filled in
   currentTab = name;
   document.querySelectorAll("#tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
   document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.id === "tab-" + name));
@@ -85,7 +86,8 @@ function selectTab(name) {
   if (name === "play") { mountTree($("tree3d")); loadLib(); }
   if (name === "schedule") loadSchedules();
   if (name === "map") { renderWizard(); pollStatus(); }
-  if (name === "settings") { loadConfig(); if (window.Wave3) window.Wave3.loadReactions(); if (typeof loadRecordings === "function" && $("advanced").open) loadRecordings(); }
+  if (name === "settings") { ready = loadConfig(); if (window.Wave3) window.Wave3.loadReactions(); if (typeof loadRecordings === "function" && $("advanced").open) loadRecordings(); }
+  return ready;
 }
 function mountTree(canvas) {
   if (!window.Tree3D || !canvas) return;
@@ -570,6 +572,20 @@ async function testNodes(nodes, target) {
   target.innerHTML = r.nodes.map((n) => n.ok
     ? `<div class="res"><b>${esc(n.name)}</b> ${esc(n.ip)}: <span class="good">reachable</span>, WLED ${esc(n.version)}, ${n.count} LEDs${n.count_match ? "" : ` <span class="bad">(config says ${n.configured_count})</span>`}</div>`
     : `<div class="res"><b>${esc(n.name)}</b> ${esc(n.ip)}: <span class="bad">unreachable</span> ${esc(n.error || "")}</div>`).join("");
+  // WLED has more outputs than we have strands for: offer to add them (existing maps are kept)
+  const seen = new Set();
+  r.nodes.filter((n) => n.ok && n.outputs && n.outputs.length > r.nodes.filter((m) => m.ip === n.ip).length).forEach((n) => {
+    if (seen.has(n.ip)) return;
+    seen.add(n.ip);
+    const b = document.createElement("button");
+    b.className = "secondary full"; b.type = "button";
+    b.textContent = `Set up all ${n.outputs.length} strands on ${n.ip}`;
+    b.onclick = async () => {
+      if (currentTab !== "settings") await selectTab("settings");    // it reloads the form, so add the rows after
+      addStrands(n.ip, n.count, n.outputs);
+    };
+    target.appendChild(b);
+  });
 }
 
 /* step 2 */
@@ -970,9 +986,31 @@ function nodeRow(n) {
   d.innerHTML = `<label>Name<input class="n-name" value="${esc(n.name)}"></label>
     <label>IP<input class="n-ip" value="${esc(n.ip)}" inputmode="decimal" autocapitalize="off"></label>
     <label>LEDs<input class="n-count" type="number" min="1" value="${esc(n.count)}" inputmode="numeric"></label>
+    <label>First LED<input class="n-start" type="number" min="0" value="${esc(n.start || 0)}" inputmode="numeric"></label>
     <button class="rm danger small" type="button">Remove</button>`;
   d.querySelector(".rm").onclick = () => d.remove();
   return d;
+}
+/* One node row per LED output of controller `ip`. Rows already there keep their name (and so their map). */
+function addStrands(ip, count, outputs) {
+  const val = (x, c) => x.querySelector(c).value.trim();
+  const rows = () => [...document.querySelectorAll("#nodeList .node")];
+  const outs = outputs && outputs.length ? outputs : [{ start: 0, count: count || 300 }];
+  let changed = 0;
+  outs.forEach((o) => {
+    const mine = rows().find((x) => val(x, ".n-ip") === ip && (parseInt(val(x, ".n-start"), 10) || 0) === o.start);
+    const row = mine || rows().find((x) => !val(x, ".n-ip") || ["192.168.1.50", "192.168.1.51"].includes(val(x, ".n-ip")));
+    if (row) {
+      if (mine && +val(row, ".n-count") === o.count) return;
+      row.querySelector(".n-ip").value = ip; row.querySelector(".n-count").value = o.count; row.querySelector(".n-start").value = o.start;
+    } else {
+      const used = rows().map((x) => val(x, ".n-name"));
+      let k = 65; while (used.includes(String.fromCharCode(k))) k++;
+      $("nodeList").appendChild(nodeRow({ name: String.fromCharCode(k), ip, count: o.count, start: o.start }));
+    }
+    changed++;
+  });
+  toast(changed ? `${ip}: ${outs.length} strand${outs.length > 1 ? "s" : ""} set up - press Save settings` : `${ip} is already set up`, "ok");
 }
 async function loadConfig() {
   let c;
@@ -999,7 +1037,7 @@ function fillDefaultSelect() {
 }
 function readForm() {
   const nodes = [...document.querySelectorAll("#nodeList .node")].map((d) => ({
-    name: d.querySelector(".n-name").value.trim(), ip: d.querySelector(".n-ip").value.trim(), count: parseInt(d.querySelector(".n-count").value, 10) }));
+    name: d.querySelector(".n-name").value.trim(), ip: d.querySelector(".n-ip").value.trim(), count: parseInt(d.querySelector(".n-count").value, 10), start: parseInt(d.querySelector(".n-start").value, 10) || 0 }));
   const o = { nodes, camera_index: (/^\s*\d+\s*$/.test($("cfgCam").value) ? +$("cfgCam").value : $("cfgCam").value.trim()),
     settle_ms: +$("cfgSettle").value, threshold: +$("cfgThr").value, udp_port: +$("cfgPort").value, rotate: $("cfgRot").value,
     scan_mode: $("cfgMode").value, mqtt: { enabled: $("mqttOn").checked } };
@@ -1022,15 +1060,8 @@ $("scanWled").onclick = () => run(async () => {
   r.devices.forEach((d) => {
     const div = document.createElement("div");
     div.className = "res";
-    div.innerHTML = `<b>${esc(d.name || "WLED")}</b> ${esc(d.ip)} &middot; ${d.count ?? "?"} LEDs <button class="small secondary" type="button">Add</button>`;
-    div.querySelector("button").onclick = () => {
-      const rows = [...document.querySelectorAll("#nodeList .node")];
-      if (rows.some((x) => x.querySelector(".n-ip").value.trim() === d.ip)) return;
-      const empty = rows.find((x) => !x.querySelector(".n-ip").value.trim() || ["192.168.1.50", "192.168.1.51"].includes(x.querySelector(".n-ip").value.trim()));
-      if (empty) { empty.querySelector(".n-ip").value = d.ip; if (d.count) empty.querySelector(".n-count").value = d.count; }
-      else $("nodeList").appendChild(nodeRow({ name: String.fromCharCode(65 + rows.length), ip: d.ip, count: d.count || 300 }));
-      toast(`Added ${d.ip} - press Save settings`, "ok");
-    };
+    div.innerHTML = `<b>${esc(d.name || "WLED")}</b> ${esc(d.ip)} &middot; ${d.count ?? "?"} LEDs${d.outputs && d.outputs.length > 1 ? ` on ${d.outputs.length} strands` : ""} <button class="small secondary" type="button">Add</button>`;
+    div.querySelector("button").onclick = () => addStrands(d.ip, d.count, d.outputs);
     $("scanResults").appendChild(div);
   });
 });
