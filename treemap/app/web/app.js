@@ -572,21 +572,31 @@ async function testNodes(nodes, target) {
   target.innerHTML = r.nodes.map((n) => n.ok
     ? `<div class="res"><b>${esc(n.name)}</b> ${esc(n.ip)}: <span class="good">reachable</span>, WLED ${esc(n.version)}, ${n.count} LEDs${n.count_match ? "" : ` <span class="bad">(config says ${n.configured_count})</span>`}</div>`
     : `<div class="res"><b>${esc(n.name)}</b> ${esc(n.ip)}: <span class="bad">unreachable</span> ${esc(n.error || "")}</div>`).join("");
-  // the strands in the form are not what WLED has (one added, or a different length): offer to match them
+  // An output configured in WLED need not have a strand on it (controllers ship with spare outputs), and a second
+  // strand may have its own controller.  So: fix a wrong length, and only offer - never assume - another output.
   const seen = new Set();
   const have = nodes || (cfg && cfg.nodes) || [];
-  r.nodes.filter((n) => n.ok && n.outputs && n.outputs.some((o) =>
-    !have.some((m) => m.ip === n.ip && (m.start || 0) === o.start && +m.count === o.count))).forEach((n) => {
-    if (seen.has(n.ip)) return;
-    seen.add(n.ip);
+  const offer = (text, ip, o) => {
     const b = document.createElement("button");
-    b.className = "secondary full"; b.type = "button";
-    b.textContent = n.outputs.length > 1 ? `Set up all ${n.outputs.length} strands on ${n.ip}` : `Set up the strand on ${n.ip}`;
+    b.className = "secondary full"; b.type = "button"; b.textContent = text;
     b.onclick = async () => {
       if (currentTab !== "settings") await selectTab("settings");    // it reloads the form, so add the rows after
-      addStrands(n.ip, n.count, n.outputs);
+      addStrands(ip, o.count, [o]);
     };
     target.appendChild(b);
+  };
+  r.nodes.filter((n) => n.ok && n.outputs && n.outputs.length).forEach((n) => {
+    if (seen.has(n.ip)) return;
+    seen.add(n.ip);
+    const mine = have.filter((m) => m.ip === n.ip), spare = [];
+    n.outputs.forEach((o) => {
+      const m = mine.find((x) => (x.start || 0) === o.start);
+      if (!m) spare.push(o);
+      else if (+m.count !== o.count) offer(`${m.name}: use WLED's length (${o.count} lights)`, n.ip, o);
+    });
+    if (!spare.length) return;
+    target.insertAdjacentHTML("beforeend", `<p class="muted">${esc(n.ip)} has ${spare.length} more output${spare.length > 1 ? "s" : ""} in WLED. Add one only if a strand is plugged into that same controller. A strand with its own controller has its own address: use Scan for WLED in Settings.</p>`);
+    spare.forEach((o) => offer(`Add lights ${o.start}-${o.start + o.count - 1} on ${n.ip}`, n.ip, o));
   });
 }
 
@@ -830,7 +840,7 @@ async function scanBlink(v, keep, ts) {
   if (!window.isSecureContext) { toast("The phone camera needs the HTTPS address."); return; }
   if (!camOn) { camFailed = false; await startCamera(); if (!camOn) return; }
   gyroLens();
-  let sess = null, fin = null;
+  let sess = null, fin = null, rc = null;
   const wrap = {
     start: async (vw) => { const r = await api("api/blinkmap/start", "POST", ts ? { view: vw, testset_id: ts.testset_id } : { view: vw }); sess = r.session_id || r.session || null; return r; },
     time: () => api("api/blinkmap/time"),
@@ -843,16 +853,38 @@ async function scanBlink(v, keep, ts) {
   const ov = $("camOverlay"); ov.getContext("2d").clearRect(0, 0, ov.width, ov.height);
   $("progBar").style.width = "0%"; $("progText").textContent = "Starting...";
   try {
-    const r = await window.BlinkCam.run({ view: v, api: wrap, video: $("camVideo"), overlayCanvas: ov, signal: abortCtl.signal, keep: !!keep, recordMeta: ts || undefined,
+    const SR = window.ScanRecorder, useVideo = !ts && !!(SR && SR.enabled() && window.MediaRecorder);
+    if (useVideo) rc = recCapture("blink", v);
+    let failed = null;
+    const r = await window.BlinkCam.run({ view: v, api: wrap, maxReplays: useVideo ? 0 : undefined, video: $("camVideo"), overlayCanvas: ov, signal: abortCtl.signal, keep: !!keep, recordMeta: ts || undefined,
       onProgress: (p) => {
         steadyUpdate(p);
         if (p.phase === "note") { toast(p.note); return; }
         $("progBar").style.width = (100 * (p.phase === "sync" ? 0 : p.phase === "done" || p.phase === "upload" ? 1 : (p.frac || 0))).toFixed(1) + "%";
         const grp = p.groups > 1 && p.group != null ? ` (group ${p.group + 1}/${p.groups})` : "";
         $("progText").textContent = (BLINK_PHASES[p.phase] || p.phase) + grp + (p.candidates ? ` - ${p.candidates} lights` : "");
-      } });
+      } }).catch((e) => {                                  // the live reading failed: the video may still be good
+        if (!useVideo || (e && e.name === "AbortError")) throw e;
+        failed = e; return { found: 0, total: 0, ms: 0, saved: false };
+      });
+    const vid = rc ? await videoResult(rc, r, v) : null;
+    if (failed && !vid) throw failed;
     $("progBar").style.width = "100%";
-    $("progText").textContent = `Done in ${Math.round(r.ms / 1000)} s`;
+    $("progText").textContent = r.ms ? `Done in ${Math.round(r.ms / 1000)} s` : "Done";
+    if (vid) {
+      $("scanResult").innerHTML = vid.html;
+      if (vid.used) { r.found = vid.found; r.saved = true; const nx = nextView(); if (nx) { wiz.view = nx; renderViewPick(); saveWiz(); } }
+      else {
+        $("blinkRetry").onclick = () => { $("scanResult").textContent = ""; scanBlink(v); };
+        $("blinkKeep").onclick = () => run(async () => {
+          const k = await api("api/offline/" + encodeURIComponent(vid.id) + "/apply", "POST", { view: v, force: true });
+          $("scanResult").innerHTML = `Kept ${k.found}/${k.total} <span class="warn">- low</span>`;
+          await pollStatus(); renderViewPick();
+        });
+      }
+      await pollStatus();
+      return r;
+    }
     if (r.saved === false) {
       $("scanResult").innerHTML = `<span class="warn">${esc(r.reason || `Only ${r.found}/${r.total} found; kept your previous scan`)}</span>`
         + `<div class="scanactions"><button id="blinkRetry" class="small secondary" type="button">Retry</button>`
@@ -877,6 +909,46 @@ async function scanBlink(v, keep, ts) {
     else { $("progText").textContent = "Scan failed"; if (!ts) toast(friendly(e), "err"); }
     if (ts) throw e;
   } finally { abortCtl = null; steadyReset(); setScanUi(false); renderViewPick(); }
+}
+
+/* "A 180/300, B 0/300", with a warning for a strand no light of which was seen */
+function strandText(strands) {
+  if (!strands || strands.length < 2) return "";
+  const none = strands.filter((s) => !s.found && s.lights >= 20);
+  return `<div class="muted">${strands.map((s) => `${esc(s.name)} ${s.found}/${s.lights}`).join(" &middot; ")}</div>`
+    + (none.length && none.length < strands.length ? `<div class="bad">No light of strand ${none.map((s) => esc(s.name)).join(", ")} was seen blinking. Flash one of its lights in Settings. If nothing lights up, its IP address is probably wrong.</div>` : "");
+}
+/* The recording of a scan is decoded on the server; it copes with hand-held movement far better than the live check.
+   -> {used, id, found, html}, or null when there is no recording to use (the live result stands). */
+async function videoResult(rc, live, view) {
+  try {
+    $("progText").textContent = "Uploading the video - keep this page open...";
+    const id = await rc.result(300000);
+    if (!id) return null;
+    const url = "api/offline/" + encodeURIComponent(id);
+    for (let k = 0; ; k++) {
+      try { await api(url + "/run", "POST", {}); break; } catch (e) { if (e.status !== 409 || k > 120) throw e; await sleep(2000); }
+    }
+    let s;
+    for (;;) {
+      await sleep(1000);
+      s = await api(url + "/status");
+      if (s.state === "done") break;
+      if (s.state !== "running") throw new Error(s.error || "The video could not be decoded");
+      $("progBar").style.width = Math.round(100 * (s.progress || 0)) + "%";
+      $("progText").textContent = `Reading the video... ${Math.round(100 * (s.progress || 0))}%`;
+    }
+    if (s.found < live.found) return null;
+    const names = strandText(s.stats && s.stats.strands);
+    if (scanOk(s.found, s.total)) {
+      await api(url + "/apply", "POST", { view });
+      return { used: true, id, found: s.found, html: `Found ${s.found}/${s.total} ${scanVerdict(s.found, s.total)}${names}` };
+    }
+    return { used: false, id, found: s.found, html: `<span class="warn">Only ${s.found}/${s.total} found; your previous scan of this side was kept</span>${names}`
+      + '<div class="scanactions"><button id="blinkRetry" class="small secondary" type="button">Retry</button>'
+      + '<button id="blinkKeep" class="small secondary" type="button">Keep anyway</button></div>' };
+  } catch (e) { toast("Video decoding failed, using the live result: " + friendly(e), "err"); return null; }
+  finally { rc.off(); }
 }
 
 /* scan coach: what to scan next, from all sides together */
@@ -1086,8 +1158,8 @@ $("scanWled").onclick = () => run(async () => {
   r.devices.forEach((d) => {
     const div = document.createElement("div");
     div.className = "res";
-    div.innerHTML = `<b>${esc(d.name || "WLED")}</b> ${esc(d.ip)} &middot; ${d.count ?? "?"} LEDs${d.outputs && d.outputs.length > 1 ? ` on ${d.outputs.length} strands` : ""} <button class="small secondary" type="button">Add</button>`;
-    div.querySelector("button").onclick = () => addStrands(d.ip, d.count, d.outputs);
+    div.innerHTML = `<b>${esc(d.name || "WLED")}</b> ${esc(d.ip)} &middot; ${d.count ?? "?"} LEDs${d.outputs && d.outputs.length > 1 ? `, ${d.outputs.length} outputs` : ""} <button class="small secondary" type="button">Add</button>`;
+    div.querySelector("button").onclick = () => addStrands(d.ip, d.count, d.outputs && d.outputs.slice(0, 1));   // spare outputs: see testNodes
     $("scanResults").appendChild(div);
   });
 });

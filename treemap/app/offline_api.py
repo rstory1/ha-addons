@@ -18,6 +18,7 @@ from fastapi import APIRouter, Body, HTTPException
 from fastapi.responses import FileResponse
 
 import offline_decode
+import videodecode
 
 _ID_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,80}")
 
@@ -90,9 +91,14 @@ def make_router(ctl):
             st["stage"], st["message"] = stage, msg
 
         try:
-            res = offline_decode.decode_recording(
-                d, coords_path=coords_path(), progress=prog, stop=lambda: running["stop"].is_set(),
-                work_long=int(opts.get("work_long") or offline_decode.WORK_LONG))
+            if opts.get("decoder") == "old":
+                res = offline_decode.decode_recording(
+                    d, coords_path=coords_path(), progress=prog, stop=lambda: running["stop"].is_set(),
+                    work_long=int(opts.get("work_long") or offline_decode.WORK_LONG))
+            else:
+                res = videodecode.decode(d, progress=lambda f, m="": st.update(progress=round(f, 4), message=m),
+                                         stop=lambda: running["stop"].is_set())
+                videodecode.save(res, d)
             st.update(state="done", progress=1.0, found=res["found"], total=res["total"], stats=res["stats"],
                       error=None, finished=time.time())
         except offline_decode.Cancelled:
@@ -158,6 +164,11 @@ def make_router(ctl):
                                             backup=True, force=bool(body.get("force")))
         if not out["saved"]:
             raise HTTPException(409, out["reason"])
+        if (res.get("stats") or {}).get("decoder") == "video":
+            view = body.get("view") or res.get("view")
+            videodecode.write_side_files(res, d, capture_dir(), view)
+        if hasattr(ctl, "notify"):
+            ctl.notify()
         return {"ok": True, "found": out["found"], "total": out["total"], "csv": out["csv"], "backup": out["backup"]}
 
     return router

@@ -113,7 +113,7 @@ def _find_schedule(o, depth=0):
 class VideoSource:
     """Sequential frame reader with a prefetch thread; hides rotation (portrait recordings)."""
 
-    def __init__(self, path, meta=None, prefetch=6):
+    def __init__(self, path, meta=None, prefetch=3):
         self.path = str(path)
         self.meta = meta or {}
         self.cap = cv2.VideoCapture(self.path)
