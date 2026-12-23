@@ -542,7 +542,7 @@ function renderWizard() {
   $("viewCard").hidden = walk; $("walkCard").hidden = !walk;
   $("btnScan").hidden = walk; $("btnWalk").hidden = !walk || walking; $("btnWalkFinish").hidden = !walking;
   $("btnCam").hidden = !ph || camOn; $("btnPreview").hidden = ph;
-  $("buildCard").hidden = walk;
+  $("aiCleanCard").hidden = $("buildCard").hidden = walk;
   $("walkBuilt").hidden = !walk;
   if (window.Wave3) window.Wave3.onWizard();
   renderStatusParts();
@@ -1018,16 +1018,46 @@ $("btnSolve").onclick = () => run(async () => {
   $("btnSolve").disabled = true;
   try {
     const r = await api("api/solve", "POST", solveBody());
-    $("solveStats").innerHTML = `<table><tr><th>Node</th><th>LEDs</th><th>&ge;1 view</th><th>&ge;2 views</th><th>interp.</th><th>never</th></tr>`
-      + r.nodes.map((s) => `<tr><td>${esc(s.node)}</td><td>${s.leds}</td><td>${s.seen_1plus}</td><td>${s.seen_2plus}</td><td>${s.interpolated}</td><td>${s.never_seen}</td></tr>`).join("")
-      + `</table><p class="muted">${r.count} LEDs from views: ${esc(r.views_used.join(", "))}.${r.angles ? ` Measured where you stood, in degrees around the tree: ${Object.entries(r.angles).map(([v, a]) => `${esc(v)} ${a}`).join(", ")}.` : ""}</p>`;
-    solved = true; $("refCard").hidden = false; $("step4Next").disabled = false;
+    paintBuild(r);
     if (window.Wave3) window.Wave3.fixCheck();
-    toast("3D tree built. Next: fix bulb heights (or finish).", "ok");
-    $("refCard").scrollIntoView({ behavior: "smooth", block: "center" });
+    toast("3D tree built. Next: clean up with Claude, or finish.", "ok");
+    $("aiCleanCard").scrollIntoView({ behavior: "smooth", block: "center" });
     pollState(); pollStatus();
   } finally { $("btnSolve").disabled = false; }
 });
+function paintBuild(r) {
+    $("solveStats").innerHTML = `<table><tr><th>Node</th><th>LEDs</th><th>&ge;1 view</th><th>&ge;2 views</th><th>interp.</th><th>never</th></tr>`
+      + r.nodes.map((s) => `<tr><td>${esc(s.node)}</td><td>${s.leds}</td><td>${s.seen_1plus}</td><td>${s.seen_2plus}</td><td>${s.interpolated}</td><td>${s.never_seen}</td></tr>`).join("")
+      + `</table><p class="muted">${r.count} LEDs from views: ${esc(r.views_used.join(", "))}.${r.angles ? ` Measured where you stood, in degrees around the tree: ${Object.entries(r.angles).map(([v, a]) => `${esc(v)} ${a}`).join(", ")}.` : ""}${r.left_out ? ` AI cleanup left out ${r.left_out} spots.` : ""}</p>`;
+    solved = true; $("refCard").hidden = false; $("step4Next").disabled = false;
+}
+/* AI cleanup: Claude outlines the tree in the scan photos; the server drops what is outside unless the map gets worse */
+$("btnAiClean").onclick = async () => {
+  const out = $("aiCleanResult"), pct = (e) => (100 * e).toFixed(1) + "%";
+  $("btnAiClean").disabled = true;
+  out.innerHTML = '<span class="spin"></span><span class="muted">Claude is looking at your photos. This can take a minute or two...</span>';
+  try {
+    const r = await api("api/map/ai_cleanup", "POST", solveBody());
+    const sides = Object.entries(r.views).filter(([, d]) => d.removed.length);
+    const score = r.error_after != null ? ` Typical miss: ${pct(r.error_before)} of the tree height before, ${pct(r.error_after)} after.` : "";
+    const head = r.used ? `Left out ${r.removed} spots that are not on the tree and built it again.${score}`
+      : !r.removed ? "Nothing to clean up: every light found is on the tree."
+        : `Found ${r.removed} spots outside the tree, but leaving them out made the map less accurate, so nothing was changed.${score}`;
+    out.innerHTML = `<p>${esc(head)}</p>`
+      + (r.ignored.length ? `<p class="warn">Not used for ${esc(r.ignored.join(", "))}: the outline did not fit.</p>` : "")
+      + sides.map(([v, d]) => `<div class="checkrow"><div class="hd"><b>${esc(v)}</b><span>${d.removed.length} left out</span></div>`
+        + `<img src="api/map/ai_cleanup/${encodeURIComponent(v)}.jpg?t=${Date.now()}" alt="Spots left out on the ${esc(v)} side" style="width:100%;border-radius:8px">`
+        + (d.nearby.length ? `<div class="muted">Nearby: ${esc(d.nearby.join(", "))}</div>` : "") + "</div>").join("")
+      + (r.used ? '<button id="btnAiUndo" class="small secondary" type="button">Undo</button>' : "");
+    if (r.build) { paintBuild(r.build); if (window.Wave3) window.Wave3.fixCheck(); pollState(); pollStatus(); }
+    if (r.used) $("btnAiUndo").onclick = () => run(async () => {
+      const u = await api("api/map/ai_cleanup/undo", "POST", solveBody());
+      out.textContent = "Undone. The tree was built from all spots again.";
+      paintBuild(u.build); if (window.Wave3) window.Wave3.fixCheck(); pollState(); pollStatus();
+    });
+  } catch (e) { out.innerHTML = `<span class="bad">${esc(friendly(e))}</span>`; }
+  finally { $("btnAiClean").disabled = false; }
+};
 $("btnRefine").onclick = async () => {
   if (!(await askConfirm("Fix bulb heights?", "Lights every bulb once with the camera where it is now. Takes a few minutes.", "Start", false))) return;
   run(async () => { await api("api/refine/start", "POST"); pollStatus(); });

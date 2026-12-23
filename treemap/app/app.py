@@ -39,6 +39,7 @@ import llm
 import map_tree
 import mapfix
 import phone_map
+import photoclean
 import presets
 import preview
 import reactions
@@ -1801,6 +1802,48 @@ class Controller:
         self._bump_coords()
         return {"restored": True, "can_undo": False}
 
+    # ---- AI cleanup: spots outside the tree, judged from the scan photos -------------
+    def ai_cleanup(self, threshold, mirror):
+        threshold = _num(threshold, "threshold", 1, 255)
+        key, model = self._llm_creds()
+        views = solve_3d.views_from_captures(self.captures_dir)
+        views = [dict(v, rows=[r for r in v["rows"] if r["peak"] >= threshold]) for v in views]
+        views = [v for v in views if v["rows"] and v["frame_w"] and v["frame_h"]]
+        photos = [(v["name"], photoclean.photo(self.captures_dir / f"{v['name']}_frame.jpg")) for v in views]
+        photos = [(v, p) for v, p in photos if p]
+        if len(views) < 2 or not photos:
+            raise ApiError(400, "Scan the sides of the tree first.")
+        try:
+            outlines = photoclean.ask(photos, key, model)
+        except llm.LLMError as e:
+            raise ApiError(502, str(e))
+        drop, rows, ignored = photoclean.plan(views, outlines)
+        cfg = self.get_config()
+        kw = {"threshold": threshold, "mirror": bool(mirror),
+              "camera_distance": float(cfg.get("camera_distance", 1.0)),
+              "node_counts": {n["name"]: n["count"] for n in cfg["nodes"]}}
+        n = sum(map(len, rows.values()))
+        try:
+            score = photoclean.compare(views, drop, **kw) if n else None
+        except (ValueError, KeyError, np.linalg.LinAlgError):
+            score = None
+        used = bool(n and score and score[1] <= photoclean.TOLERANCE * score[0])
+        for v in views:
+            if v["name"] in rows:
+                photoclean.picture(self.captures_dir, v, outlines[v["name"]]["outline"], rows[v["name"]])
+        built = None
+        if used:
+            photoclean.save(self.captures_dir, drop)
+            built = self.solve(threshold, mirror, "views")
+        return {"used": used, "removed": n, "ignored": ignored, "build": built,
+                "error_before": score and round(score[0], 4), "error_after": score and round(score[1], 4),
+                "views": {v: {"removed": [f"{r['node']}{r['index']}" for r in rs],
+                              "nearby": outlines[v]["nearby"]} for v, rs in rows.items()}}
+
+    def ai_cleanup_undo(self, threshold, mirror):
+        photoclean.clear(self.captures_dir)
+        return {"build": self.solve(threshold, mirror, "views")}
+
     # ---- Home Assistant reactions --------------------------------------------------
     def start_reactions(self):
         self.reaction_runner.start()
@@ -1859,6 +1902,7 @@ class Controller:
                 views = solve_3d.views_from_captures(self.captures_dir)
                 if not views:
                     raise FileNotFoundError("no captures")
+                views = photoclean.without(views, photoclean.load(self.captures_dir))
                 try:
                     res = solve_3d.solve_captures(views, threshold, bool(mirror), dist, counts)
                 except ValueError as e:
@@ -1884,7 +1928,8 @@ class Controller:
         refined = self._reapply_refine()
         return {"solver": solver or "classic", "count": int(len(res["x"])), "nodes": solve_3d.node_stats(res),
                 "views_used": [v for v in VIEWS if (self.captures_dir / f"{v}.csv").exists()],
-                "refined": refined, "angles": angles}
+                "refined": refined, "angles": angles,
+                "left_out": sum(map(len, photoclean.load(self.captures_dir).values())) if solver == "views" else 0}
 
     def coords_json(self):
         with self.lock:
@@ -2662,6 +2707,23 @@ def create_app(config_path=None, captures_dir=None, coords_path=None, background
     @app.post("/api/map/cleanup/undo")
     def cleanup_undo():
         return ctl.cleanup_undo()
+
+    @app.post("/api/map/ai_cleanup")
+    def ai_cleanup(body: dict | None = Body(None)):
+        body = body or {}
+        return ctl.ai_cleanup(body.get("threshold", ctl.get_config()["threshold"]), body.get("mirror", False))
+
+    @app.post("/api/map/ai_cleanup/undo")
+    def ai_cleanup_undo(body: dict | None = Body(None)):
+        body = body or {}
+        return ctl.ai_cleanup_undo(body.get("threshold", ctl.get_config()["threshold"]), body.get("mirror", False))
+
+    @app.get("/api/map/ai_cleanup/{view}.jpg")
+    def ai_cleanup_picture(view: str):
+        p = ctl.captures_dir / f"{view}_cleanup.jpg"
+        if view not in VIEWS or not p.exists():
+            raise ApiError(404, "No cleanup picture of this side.")
+        return FileResponse(p, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
     # ---- Home Assistant reactions ------------------------------------------------
     @app.get("/api/reactions")

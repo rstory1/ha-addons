@@ -236,6 +236,12 @@
       <button id="btnSolve" class="primary full" type="button">Build 3D</button>
       <div id="solveStats"></div>
     </div>
+    <div class="card" id="aiCleanCard">
+      <h2>AI cleanup</h2>
+      <p class="muted">Claude looks at your scan photos and outlines the tree. Reflections in windows and spots on walls or the floor are left out and the tree is built again, unless that makes it less accurate. Your scan photos are sent to Claude.</p>
+      <button id="btnAiClean" class="secondary full" type="button">Clean up with Claude</button>
+      <div id="aiCleanResult"></div>
+    </div>
     <div class="card" id="refCard" hidden>
       <h2>Fix bulb heights</h2>
       <p class="muted">Put the camera at any tape mark with the whole tree in view, dark room. Lights each bulb once (about 3&ndash;4 min) and corrects bulbs whose height is off. Uses the server camera (DroidCam or USB).</p>
