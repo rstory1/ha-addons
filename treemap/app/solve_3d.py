@@ -31,6 +31,8 @@ from pathlib import Path
 
 import numpy as np
 
+MAX_ROLL = np.radians(12.0)     # solve_views(fit_roll): largest sideways lean of a hand-held phone
+ROLL_PULL = 0.5
 AUTO_DISTANCES = (0.0, 0.8, 1.2, 2.0, 4.0)   # camera_distance candidates for solve_views
 VIEW_ANGLES = {"front": 0, "right": 90, "back": 180, "left": 270}
 OUTLIER_DIST = 0.15      # drop detection if this far from neighbor midpoint...
@@ -361,6 +363,30 @@ def views_from_captures(capture_dir):
     return views
 
 
+def solve_captures(views, threshold=40.0, mirror=False, camera_distance=1.0, node_counts=None):
+    """Solve the four sides, measuring where the person really stood and how the phone leaned.
+
+    Nobody stands at exact quarter turns; assuming it misplaces lights.  Falls back to exact
+    quarter turns when there are too few sides to tell or the measured angles are not credible.
+    The result's "angles_measured" says which it was."""
+    kw = dict(threshold=threshold, mirror=mirror, verbose=False, camera_distance=camera_distance,
+              node_counts=node_counts)
+    fixed = solve_views(views, fix_angles=True, **kw)
+    fixed["angles_measured"] = False
+    if len(fixed["used_views"]) < 3:         # two sides fit any angle about equally well
+        return fixed
+    try:
+        free = solve_views(views, fit_roll=True, **kw)
+    except (ValueError, np.linalg.LinAlgError):
+        return fixed
+    seeds = np.array([views[i]["angle_deg"] for i in free["used_views"]], float)
+    off = np.abs(free["angles_deg"] - (seeds - seeds[0]))
+    if off.max() > 44.0 or not free["sigma"] < fixed["sigma"]:       # 45 = the solver's limit
+        return fixed
+    free["angles_measured"] = True
+    return free
+
+
 def _toward(X, Y, phi):
     """Distance of each point toward a camera at ring angle phi (see module doc)."""
     return X * np.sin(phi) - Y * np.cos(phi)
@@ -398,7 +424,7 @@ def _fill_and_smooth(X, Y, Z, segs, node_names, smooth, verbose):
 
 def solve_views(views, threshold=40.0, mirror=False, verbose=True, smooth=True,
                 camera_distance=None, fix_angles=False, iters=30, max_angle_dev=45.0,
-                node_counts=None):
+                node_counts=None, fit_roll=False):
     """Joint N-view solve at arbitrary (approximate) camera angles.
 
     views: list of {angle_deg (optional, approximate; ring convention of the module
@@ -407,6 +433,7 @@ def solve_views(views, threshold=40.0, mirror=False, verbose=True, smooth=True,
     fix_angles: treat angle_deg as exact (the classic 4-view case: 0/90/180/270).
     Otherwise angle_deg only seeds the fit (missing angles -> evenly spread in list
     order) and every view's angle is refined, within +-max_angle_dev of its seed.
+    fit_roll: also estimate how far each (hand-held) camera leaned sideways.
 
     Model, per view v and LED P=(X,Y,Z), with k = (D - toward)/D perspective factor:
         h_obs = s_v (X cos phi_v + Y sin phi_v + c_v) / k
@@ -425,11 +452,11 @@ def solve_views(views, threshold=40.0, mirror=False, verbose=True, smooth=True,
         # one whose model explains the detections best, then run it to convergence
         best = min(AUTO_DISTANCES, key=lambda d: solve_views(
             views, threshold, mirror, False, False, d, fix_angles, 10, max_angle_dev,
-            node_counts)["sigma"])
+            node_counts, fit_roll)["sigma"])
         if verbose:
             print(f"  camera distance: {best} tree heights")
         return solve_views(views, threshold, mirror, verbose, smooth, best, fix_angles,
-                           iters, max_angle_dev, node_counts)
+                           iters, max_angle_dev, node_counts, fit_roll)
 
     views = [v for v in views if v.get("rows")]
     if not views:
@@ -495,6 +522,13 @@ def solve_views(views, threshold=40.0, mirror=False, verbose=True, smooth=True,
     c = np.array([np.nanmedian(h) for h in Hs])
     Hs, Zs = np.array(Hs), np.array(Zs)
     ZCs = np.array(ZCs)
+    H0, Z0, roll = Hs.copy(), Zs.copy(), np.zeros(nv)
+
+    def level(i, a, m=slice(None)):
+        """View i's observations turned back by a camera roll a (about the image centre)."""
+        h, z = H0[i][m], Z0[i][m] - ZCs[i]
+        return h * np.cos(a) + z * np.sin(a), ZCs[i] + z * np.cos(a) - h * np.sin(a)
+
     obs = ~np.isnan(Hs)
     Wbase = np.array(Ws)
     Wbase = np.where(obs, Wbase / max(np.median(Wbase[obs]), 1e-9), 0.0)
@@ -532,11 +566,12 @@ def solve_views(views, threshold=40.0, mirror=False, verbose=True, smooth=True,
         return Xn, Yn, Zn
 
     def view_resid(i, p, X, Y, Z, m):
-        ph, ss, cc, tt = p
+        ph, ss, cc, tt, ro = p
         k = _kfac(X[m], Y[m], ph, D)
         hw = X[m] * np.cos(ph) + Y[m] * np.sin(ph)
-        rh = Hs[i][m] - ss * (hw + cc) / k
-        rz = Zs[i][m] - ZCs[i] - ss * (Z[m] + tt) / k
+        ho, zo = level(i, ro, m)
+        rh = ho - ss * (hw + cc) / k
+        rz = zo - ZCs[i] - ss * (Z[m] + tt) / k
         return rh, rz
 
     for it in range(iters):
@@ -564,7 +599,7 @@ def solve_views(views, threshold=40.0, mirror=False, verbose=True, smooth=True,
         res = np.full((nv, n_total), np.nan)
         for i in range(nv):
             m = obs[i] & ~np.isnan(X) & ~np.isnan(Z)
-            rh, rz = view_resid(i, (phi[i], s[i], c[i], t[i]), X, Y, Z, m)
+            rh, rz = view_resid(i, (phi[i], s[i], c[i], t[i], roll[i]), X, Y, Z, m)
             res[i, m] = np.hypot(rh, rz)
         sig = max(np.nanmedian(res) / 1.18, 0.006)
         wrob = np.where(np.isnan(res), 0.0, np.minimum(1.0, 2.0 * sig / np.maximum(res, 1e-12)))
@@ -581,19 +616,22 @@ def solve_views(views, threshold=40.0, mirror=False, verbose=True, smooth=True,
             free_phi = (not fix_angles) and i > 0
             free_s = i > 0
             free_t = i > 0
-            p0 = np.array([phi[i], s[i], c[i], t[i]])
-            idx = [j for j, f in enumerate([free_phi, free_s, True, free_t]) if f]
-            lo = np.array([seed[i] - np.radians(max_angle_dev), 0.4, -5, -5.0])
-            hi = np.array([seed[i] + np.radians(max_angle_dev), 2.5, 5, 5.0])
+            p0 = np.array([phi[i], s[i], c[i], t[i], roll[i]])
+            idx = [j for j, f in enumerate([free_phi, free_s, True, free_t, fit_roll]) if f]
+            lo = np.array([seed[i] - np.radians(max_angle_dev), 0.4, -5, -5.0, -MAX_ROLL])
+            hi = np.array([seed[i] + np.radians(max_angle_dev), 2.5, 5, 5.0, MAX_ROLL])
 
             def fun(q, i=i, m=m, sw=sw, p0=p0, idx=idx):
                 p = p0.copy(); p[idx] = q
                 rh, rz = view_resid(i, p, X, Y, Z, m)
-                return np.concatenate([sw * rh, sw * rz])
+                # weak pull to level: rolls common to all views are only the tree leaning
+                return np.concatenate([sw * rh, sw * rz, [ROLL_PULL * p[4]]])
             sol = least_squares(fun, p0[idx], bounds=(lo[idx], hi[idx]), method="trf",
                                 x_scale=1.0, max_nfev=20)
             p0[idx] = sol.x
-            phi[i], s[i], c[i], t[i] = p0
+            phi[i], s[i], c[i], t[i], roll[i] = p0
+            if fit_roll:
+                Hs[i], Zs[i] = level(i, roll[i])
         if verbose and (it % 10 == 9 or it == iters - 1):
             print(f"  iter {it + 1}: sigma={sig:.4f}  "
                   f"angles={np.round(np.degrees(phi), 1).tolist()}")
@@ -613,7 +651,7 @@ def solve_views(views, threshold=40.0, mirror=False, verbose=True, smooth=True,
         "node": node_arr, "index": index_arr, "x": X, "y": Y, "z": Z,
         "r": np.hypot(X, Y), "theta_deg": np.degrees(np.arctan2(Y, X)),
         "nviews": nviews, "interp": interp, "fully_interp": nviews == 0,
-        "angles_deg": np.degrees(phi), "sigma": float(np.nanmedian(res) / 1.18), "camera_distance": D, "view_rms": view_rms, "used_views": kept,
+        "angles_deg": np.degrees(phi), "roll_deg": np.degrees(roll), "sigma": float(np.nanmedian(res) / 1.18), "camera_distance": D, "view_rms": view_rms, "used_views": kept,
     }
 
 

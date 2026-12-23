@@ -1020,7 +1020,7 @@ $("btnSolve").onclick = () => run(async () => {
     const r = await api("api/solve", "POST", solveBody());
     $("solveStats").innerHTML = `<table><tr><th>Node</th><th>LEDs</th><th>&ge;1 view</th><th>&ge;2 views</th><th>interp.</th><th>never</th></tr>`
       + r.nodes.map((s) => `<tr><td>${esc(s.node)}</td><td>${s.leds}</td><td>${s.seen_1plus}</td><td>${s.seen_2plus}</td><td>${s.interpolated}</td><td>${s.never_seen}</td></tr>`).join("")
-      + `</table><p class="muted">${r.count} LEDs from views: ${esc(r.views_used.join(", "))}.</p>`;
+      + `</table><p class="muted">${r.count} LEDs from views: ${esc(r.views_used.join(", "))}.${r.angles ? ` Measured where you stood, in degrees around the tree: ${Object.entries(r.angles).map(([v, a]) => `${esc(v)} ${a}`).join(", ")}.` : ""}</p>`;
     solved = true; $("refCard").hidden = false; $("step4Next").disabled = false;
     if (window.Wave3) window.Wave3.fixCheck();
     toast("3D tree built. Next: fix bulb heights (or finish).", "ok");

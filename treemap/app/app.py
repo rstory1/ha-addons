@@ -1853,13 +1853,19 @@ class Controller:
             raise ApiError(400, "solver must be 'classic' or 'views'")
         dist = float(self.get_config().get("camera_distance", 1.0))
         counts = {n["name"]: n["count"] for n in self.get_config()["nodes"]}
+        angles = None
         try:
-            if solver == "views":       # joint N-view solver with fixed 90 degree angles
+            if solver == "views":       # joint solver; measures the real camera angles
                 views = solve_3d.views_from_captures(self.captures_dir)
                 if not views:
                     raise FileNotFoundError("no captures")
-                res = solve_3d.solve_views(views, threshold, bool(mirror), verbose=False,
-                                           camera_distance=dist, fix_angles=True, node_counts=counts)
+                try:
+                    res = solve_3d.solve_captures(views, threshold, bool(mirror), dist, counts)
+                except ValueError as e:
+                    raise ApiError(400, str(e))
+                if res["angles_measured"]:
+                    angles = {views[i]["name"]: round(float(a)) for i, a in
+                              zip(res["used_views"], res["angles_deg"])}
             else:
                 res = solve_3d.solve(self.captures_dir, threshold, bool(mirror), verbose=False,
                                      camera_distance=dist, node_counts=counts)
@@ -1878,7 +1884,7 @@ class Controller:
         refined = self._reapply_refine()
         return {"solver": solver or "classic", "count": int(len(res["x"])), "nodes": solve_3d.node_stats(res),
                 "views_used": [v for v in VIEWS if (self.captures_dir / f"{v}.csv").exists()],
-                "refined": refined}
+                "refined": refined, "angles": angles}
 
     def coords_json(self):
         with self.lock:
