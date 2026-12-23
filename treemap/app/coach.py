@@ -121,7 +121,7 @@ def rules(f):
             how.append("Step back a little, or turn on a dim lamp behind you so the phone lowers its exposure.")
         if (d.get("frames_lost_to_movement") or 0) > SHAKY:
             why.append("The phone moved a lot.")
-            how.append("Lean the phone on something solid.")
+            how.append("Hand-held is fine, but keep both hands on the phone and stay in one spot.")
         if why:
             low = d["found_fraction"] < LOW_FRAC
             (out if low else extra).append({"view": v, "why": " ".join(why), "how": " ".join(how), "must": low})

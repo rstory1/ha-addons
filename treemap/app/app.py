@@ -80,7 +80,7 @@ PHONEMAP_MAX_S = 20 * 60                              # auto-cancel an abandoned
 BLINKMAP_MAX_S = 10 * 60                              # blink scan / walk-around: auto-cancel
 WALK_MAX_SAMPLES = 400
 # per-path request body limits (bytes) for the big blink-scan uploads; other paths are unlimited
-BODY_LIMITS = {"/api/blinkmap/finish": 12 * 1024 * 1024, "/api/walk/sample": 2 * 1024 * 1024}   # finish carries tracks + 3 images
+BODY_LIMITS = {"/api/blinkmap/finish": 48 * 1024 * 1024, "/api/walk/sample": 2 * 1024 * 1024}   # finish carries tracks + 3 images
 WLED_TIMEOUT_S = 1.5
 DEFAULT_PARAMS = {"brightness": 0.6, "speed": 1.0, "gamma": 2.2, "color": [255, 147, 41],
                   # extra params for the 3D effects (effects.EXTRA_PARAM_KEYS)
@@ -133,7 +133,7 @@ def validate_config(raw, base):
                 if o["ip"] == ip and start < o.get("start", 0) + o["count"] \
                         and o.get("start", 0) < start + node["count"]:
                     raise ApiError(400, f"nodes '{o['name']}' and '{name}' use the same LEDs of {ip} - "
-                                        "set 'First LED' of the second strand (e.g. 300)")
+                                        f"set 'First LED' of '{name}' to where it starts on the controller")
             nodes.append(node)
         cfg["nodes"] = nodes
     if "camera_index" in raw:
@@ -2009,6 +2009,16 @@ class Controller:
         self.notify()
         return {"recipe": clean, "warnings": warnings, "started": started, "note": note}
 
+    def describe_tree(self):
+        """Strands, light counts and every light's position, as Claude gets them for a scene."""
+        nodes, coords = self.get_config()["nodes"], None
+        if self.coords_path.exists():
+            try:
+                coords = effects.load_coords(self.coords_path)
+            except (OSError, ValueError, KeyError) as e:
+                self._set_error(f"Could not read the tree map: {e}")
+        return scene.describe_tree(nodes, coords)
+
     def generate_scene(self, prompt, refine=False):
         if self.mode in BUSY_MODES:
             raise ApiError(409, "A capture is running - press Stop first.")
@@ -2017,7 +2027,7 @@ class Controller:
         key, model = self._llm_creds()
         previous = scene.ACTIVE.get() if refine else None
         try:
-            recipe, _ = llm.generate_scene(prompt, key, model, previous)
+            recipe, _ = llm.generate_scene(prompt, key, model, previous, tree=self.describe_tree())
         except llm.LLMError as e:
             raise ApiError(502, str(e))
         return self._activate_scene(recipe, prompt)
@@ -2219,6 +2229,7 @@ class Controller:
                 stats = self.capture_stats(view, float(self.get_config()["threshold"]))
         except (OSError, ValueError, KeyError) as e:
             raise ApiError(500, f"Could not read the {view} scan data: {e}")
+        stats["strands"] = [{"name": n["name"], "lights": n["count"]} for n in self.get_config()["nodes"]]
         main = overlay if overlay.exists() else frame
         extra = [jpeg(frame)] if blink and frame.exists() and main is overlay else []
         try:

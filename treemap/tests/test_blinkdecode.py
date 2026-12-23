@@ -24,13 +24,13 @@ def tree(n, turns, phase):
     return np.column_stack([x, y]), np.sin(a) > -0.15
 
 
-def scan(seed=0, strands=1, noise=6.0, glow=4, mirror=0.0, slip=0.0, mixed=0.0, gain=300.0):
+def scan(seed=0, strands=(300,), noise=6.0, glow=4, mirror=0.0, slip=0.0, mixed=0.0, gain=300.0):
     """-> (tracks, schedule, truth {global: (x, y)} of the visible LEDs)."""
     rng = np.random.default_rng(seed)
-    parts = [tree(300, 9, k * math.pi) for k in range(strands)]
+    parts = [tree(c, max(1, round(9 * c / 300)), 2 * math.pi * k / len(strands)) for k, c in enumerate(strands)]
     pos, vis = np.vstack([p for p, _ in parts]), np.concatenate([v for _, v in parts])
     vis &= rng.random(len(vis)) < 0.85
-    sch = blinkmap.build_schedule([{"name": "AB"[k], "count": 300} for k in range(strands)],
+    sch = blinkmap.build_schedule([{"name": chr(65 + k), "count": c} for k, c in enumerate(strands)],
                                   symbol_ms=SYM, repeats=3, pilot_symbols=8, t0_epoch_ms=20000.0, groups=4)
     G, P, R = sch["groups"], sch["symbols_per_repeat"], sch["repeats"]
     book = blinkmap.make_codebook(sch["group_size"])
@@ -82,15 +82,16 @@ def grade(rows, truth, tol=120.0):
     return len(rows) - len(wrong), wrong
 
 
-CASES = {"clean": {}, "two_strands": {"strands": 2}, "mirror": {"mirror": 0.25}, "noisy": {"noise": 28.0},
+CASES = {"clean": {}, "two_strands": {"strands": (300, 300)}, "mirror": {"mirror": 0.25}, "noisy": {"noise": 28.0},
          "overexposed": {"gain": 900.0}, "slips": {"slip": 0.15}, "mixed": {"mixed": 0.15},
-         "everything": {"strands": 2, "noise": 18.0, "mirror": 0.15, "slip": 0.08, "mixed": 0.08, "gain": 500.0}}
+         "uneven": {"strands": (50, 100, 300, 7, 200)}, "six": {"strands": (300,) * 6},
+         "everything": {"strands": (300, 300), "noise": 18.0, "mirror": 0.15, "slip": 0.08, "mixed": 0.08, "gain": 500.0}}
 
 
 @pytest.mark.parametrize("name", CASES)
 def test_simulated_tree(name):
     good = bad = visible = strict = 0
-    for seed in range(3):
+    for seed in range(1 if name == "six" else 3):
         tracks, sch, truth = scan(seed, **CASES[name])
         info = {}
         rows = blinkdecode.decode(tracks, sch, OFFSET, W, H, info)

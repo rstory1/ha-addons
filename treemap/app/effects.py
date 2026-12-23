@@ -171,6 +171,8 @@ def render(name, t, c, color=None, extra=None):
         kw["color"] = np.asarray(color, float) / 255.0
     if extra and name in _fx3d.EFFECTS3D:
         kw.update({k: v for k, v in extra.items() if k in EXTRA_PARAM_KEYS and v is not None})
+    if name == "scene":                       # layers can be aimed at strands / lights
+        kw.update(node=c.get("node"), index=c.get("index"))
     return fn(t, c["x"], c["y"], c["z"], c["r"], c["theta"], **kw)
 
 

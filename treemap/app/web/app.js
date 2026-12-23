@@ -572,14 +572,16 @@ async function testNodes(nodes, target) {
   target.innerHTML = r.nodes.map((n) => n.ok
     ? `<div class="res"><b>${esc(n.name)}</b> ${esc(n.ip)}: <span class="good">reachable</span>, WLED ${esc(n.version)}, ${n.count} LEDs${n.count_match ? "" : ` <span class="bad">(config says ${n.configured_count})</span>`}</div>`
     : `<div class="res"><b>${esc(n.name)}</b> ${esc(n.ip)}: <span class="bad">unreachable</span> ${esc(n.error || "")}</div>`).join("");
-  // WLED has more outputs than we have strands for: offer to add them (existing maps are kept)
+  // the strands in the form are not what WLED has (one added, or a different length): offer to match them
   const seen = new Set();
-  r.nodes.filter((n) => n.ok && n.outputs && n.outputs.length > r.nodes.filter((m) => m.ip === n.ip).length).forEach((n) => {
+  const have = nodes || (cfg && cfg.nodes) || [];
+  r.nodes.filter((n) => n.ok && n.outputs && n.outputs.some((o) =>
+    !have.some((m) => m.ip === n.ip && (m.start || 0) === o.start && +m.count === o.count))).forEach((n) => {
     if (seen.has(n.ip)) return;
     seen.add(n.ip);
     const b = document.createElement("button");
     b.className = "secondary full"; b.type = "button";
-    b.textContent = `Set up all ${n.outputs.length} strands on ${n.ip}`;
+    b.textContent = n.outputs.length > 1 ? `Set up all ${n.outputs.length} strands on ${n.ip}` : `Set up the strand on ${n.ip}`;
     b.onclick = async () => {
       if (currentTab !== "settings") await selectTab("settings");    // it reloads the form, so add the rows after
       addStrands(n.ip, n.count, n.outputs);
@@ -1012,6 +1014,11 @@ function nodeRow(n) {
   d.querySelector(".rm").onclick = () => d.remove();
   return d;
 }
+/* First free strand name: A..Z, then S27, S28, ... */
+function freeName() {
+  const used = new Set([...document.querySelectorAll("#nodeList .n-name")].map((x) => x.value.trim()));
+  for (let k = 0; ; k++) { const n = k < 26 ? String.fromCharCode(65 + k) : `S${k + 1}`; if (!used.has(n)) return n; }
+}
 /* One node row per LED output of controller `ip`. Rows already there keep their name (and so their map). */
 function addStrands(ip, count, outputs) {
   const val = (x, c) => x.querySelector(c).value.trim();
@@ -1025,9 +1032,7 @@ function addStrands(ip, count, outputs) {
       if (mine && +val(row, ".n-count") === o.count) return;
       row.querySelector(".n-ip").value = ip; row.querySelector(".n-count").value = o.count; row.querySelector(".n-start").value = o.start;
     } else {
-      const used = rows().map((x) => val(x, ".n-name"));
-      let k = 65; while (used.includes(String.fromCharCode(k))) k++;
-      $("nodeList").appendChild(nodeRow({ name: String.fromCharCode(k), ip, count: o.count, start: o.start }));
+      $("nodeList").appendChild(nodeRow({ name: freeName(), ip, count: o.count, start: o.start }));
     }
     changed++;
   });
@@ -1072,7 +1077,7 @@ const saveCfg = () => run(async () => {
   fillFlashNodes(cfg.nodes); toast("Settings saved", "ok");
 });
 $("saveCfg").onclick = saveCfg; $("saveCfg2").onclick = saveCfg;
-$("addNode").onclick = () => $("nodeList").appendChild(nodeRow({ name: String.fromCharCode(65 + document.querySelectorAll("#nodeList .node").length), ip: "", count: 300 }));
+$("addNode").onclick = () => $("nodeList").appendChild(nodeRow({ name: freeName(), ip: "", count: 300 }));
 $("scanWled").onclick = () => run(async () => {
   $("scanResults").innerHTML = '<p class="muted"><span class="spin"></span>Scanning your network (about 5 s)...</p>';
   const r = await api("api/scan", "POST");

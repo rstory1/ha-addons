@@ -8,7 +8,11 @@ pure, vectorised function of t and the LED coordinates (no state between frames)
 Recipe format::
 
     {"name": str, "description": str,
-     "layers": [ {"type": ..., "blend": "add"|"max"|"over"|"multiply", "opacity": 0..1, ...}, ... ]}
+     "layers": [ {"type": ..., "blend": "add"|"max"|"over"|"multiply", "opacity": 0..1,
+                  "where": {...}, ...}, ... ]}
+
+`where` (optional) limits a layer to some lights: strands, ranges of lights on a strand, a height
+range, a side of the tree.  A light must satisfy every part that is given (see _clean_where).
 
 Up to 6 layers are composited in order onto black. Layer types and their parameters are
 listed in LAYER_SPECS / SCHEMA_TEXT below (SCHEMA_TEXT is also what the LLM is told).
@@ -113,6 +117,56 @@ class _Ctx:
         return out or [list(c) for c in default]
 
 
+def _is_num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and bool(np.isfinite(v))
+
+
+def _clean_where(w, c, strands=None):
+    """{"strands": [name], "lights": [{"strand", "from", "to"}], "height": [lo, hi], "side": {"angle", "width"}}
+    -> cleaned dict, or None when there is nothing to limit.  strands {name: count} (optional): the names that exist."""
+    if w is None or w == {}:
+        return None
+    if not isinstance(w, dict):
+        c.errors.append(f"{c.label}: 'where' must be an object")
+        return None
+    out = {}
+
+    def known(name):
+        if strands is not None and name not in strands:
+            c.errors.append(f"{c.label}: there is no strand {name!r} (strands: {', '.join(strands) or 'none'})")
+
+    if w.get("strands") is not None:
+        names = w["strands"] if isinstance(w["strands"], list) else [w["strands"]]
+        out["strands"] = [str(n)[:60] for n in names][:100]
+        for n in out["strands"]:
+            known(n)
+    if w.get("lights") is not None:
+        out["lights"] = []
+        for q in (w["lights"] if isinstance(w["lights"], list) else [w["lights"]])[:60]:
+            if not isinstance(q, dict) or not (_is_num(q.get("from")) and _is_num(q.get("to"))) or "strand" not in q:
+                c.errors.append(f"{c.label}: each of 'where.lights' must be {{strand, from, to}}")
+                continue
+            a, b = sorted((int(q["from"]), int(q["to"])))
+            known(str(q["strand"]))
+            out["lights"].append({"strand": str(q["strand"])[:60], "from": a, "to": b})
+    if w.get("height") is not None:
+        h = w["height"]
+        if isinstance(h, list) and len(h) == 2 and all(map(_is_num, h)):
+            out["height"] = sorted(min(max(float(v), 0.0), 1.0) for v in h)
+        else:
+            c.errors.append(f"{c.label}: 'where.height' must be [low, high] between 0 and 1")
+    if w.get("side") is not None:
+        s = w["side"]
+        if isinstance(s, dict) and _is_num(s.get("angle")):
+            out["side"] = {"angle": float(s["angle"]) % 360.0, "width": c.num(s, "width", 1, 360, 180.0)}
+        else:
+            c.errors.append(f"{c.label}: 'where.side' must be {{angle, width}} in degrees")
+    for k in w:
+        if k not in ("strands", "lights", "height", "side"):
+            c.warnings.append(f"{c.label}: 'where.{k}' is not known and was ignored")
+    return out or None
+
+
 def _clean_solid(d, c):
     return {"color": c.color(d, "color", COLOR_NAMES["warm"])}
 
@@ -213,9 +267,11 @@ CLEANERS = {"solid": _clean_solid, "height_gradient": _clean_height_gradient, "b
 LAYER_TYPES = tuple(CLEANERS)
 
 
-def validate_recipe(obj):
+def validate_recipe(obj, strands=None):
     """Return (clean_recipe, warnings). Clamps numbers, normalises colors to [r,g,b],
-    fills defaults. Raises ValueError (message lists every problem) if unusable."""
+    fills defaults. Raises ValueError (message lists every problem) if unusable.
+    strands {name: count}: reject layers aimed at a strand that does not exist (new scenes only: a saved
+    scene must keep loading after a strand was removed)."""
     if isinstance(obj, str):
         try:
             obj = json.loads(obj)
@@ -247,6 +303,9 @@ def validate_recipe(obj):
                  "blend": c.choice(ly, "blend", BLENDS, "add"),
                  "opacity": c.num(ly, "opacity", 0, 1, 1.0)}
         clean.update(CLEANERS[typ](ly, c))
+        where = _clean_where(ly.get("where"), c, strands)
+        if where:
+            clean["where"] = where
         layers.append(clean)
     if errors:
         raise ValueError("; ".join(errors))
@@ -427,16 +486,65 @@ def _blend(canvas, rgb, a, mode, opacity):
     return canvas * (1.0 - a) + canvas * rgb * a              # multiply
 
 
-def render_recipe(recipe, t, x, y, z, r, theta):
-    """Render a *validated* recipe -> (N,3) floats in 0..1."""
+def _where_mask(w, z, theta, node, index):
+    """Bool mask of the lights a layer applies to.  Without node / index the strand parts do not limit anything."""
+    m = np.ones(len(z), bool)
+    if "height" in w:
+        m &= (z >= w["height"][0] - 1e-9) & (z <= (w["height"][1] if w["height"][1] < 1 else np.inf))
+    if "side" in w:
+        off = (np.degrees(theta) - w["side"]["angle"] + 180.0) % 360.0 - 180.0
+        m &= np.abs(off) <= w["side"]["width"] / 2.0 + 1e-9
+    if node is not None:
+        if "strands" in w:
+            m &= np.isin(node, w["strands"])
+        if "lights" in w and index is not None:
+            pick = np.zeros(len(z), bool)
+            for q in w["lights"]:
+                pick |= (node == q["strand"]) & (index >= q["from"]) & (index <= q["to"])
+            m &= pick
+    return m
+
+
+def render_recipe(recipe, t, x, y, z, r, theta, node=None, index=None):
+    """Render a *validated* recipe -> (N,3) floats in 0..1.  node / index: strand name and light number per LED."""
     x, y, z, r, theta = (np.asarray(v, float) for v in (x, y, z, r, theta))
     if theta.size and np.max(np.abs(theta)) > 2 * np.pi + 1e-6:   # degrees slipped in
         theta = np.radians(theta)
     canvas = np.zeros((len(z), 3))
     for L in recipe["layers"]:
         rgb, a = RENDERERS[L["type"]](L, float(t), x, y, z, r, theta)
+        if L.get("where"):
+            a = a * _where_mask(L["where"], z, theta, node, index)
         canvas = _blend(canvas, rgb, a, L["blend"], L["opacity"])
     return np.clip(np.nan_to_num(canvas), 0.0, 1.0)
+
+
+# --------------------------------------------------------------------------
+# The real tree, described for the LLM
+# --------------------------------------------------------------------------
+MAX_LISTED = 2500           # lights listed one by one; a bigger tree lists every 2nd, 3rd, ... light
+
+
+def describe_tree(nodes, coords=None):
+    """{"strands": [{name, lights, mapped}], "list_every", "positions": {strand: [[height %, angle deg, radius %] | null]}}
+    nodes: config nodes; coords: effects.load_coords() or None when the tree is not mapped yet."""
+    out = {"strands": [], "total_lights": sum(int(n["count"]) for n in nodes)}
+    if coords is None or not len(coords["z"]):
+        out["strands"] = [{"name": n["name"], "lights": int(n["count"]), "mapped": 0} for n in nodes]
+        return out
+    step = max(1, -(-out["total_lights"] // MAX_LISTED))
+    rmax = max(float(np.max(coords["r"])), 1e-9)
+    out.update(list_every=step, positions={})
+    for n in nodes:
+        rows = np.nonzero((coords["node"] == n["name"]) & (coords["index"] < int(n["count"])))[0]
+        at = {int(coords["index"][i]): i for i in rows}
+        out["strands"].append({"name": n["name"], "lights": int(n["count"]), "mapped": len(at)})
+        if at:
+            out["positions"][n["name"]] = [
+                [int(round(100 * coords["z"][at[k]])), int(round(np.degrees(coords["theta"][at[k]]))) % 360,
+                 int(round(100 * coords["r"][at[k]] / rmax))] if k in at else None
+                for k in range(0, int(n["count"]), step)]
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -463,9 +571,9 @@ class Scene:
         with self._lock:
             return self._recipe
 
-    def effect(self, t, x, y, z, r, theta):
+    def effect(self, t, x, y, z, r, theta, node=None, index=None):
         """Scene from prompt: renders the currently loaded scene recipe."""
-        return render_recipe(self.get(), t, x, y, z, r, theta)
+        return render_recipe(self.get(), t, x, y, z, r, theta, node, index)
 
 
 ACTIVE = Scene()

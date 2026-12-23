@@ -168,13 +168,22 @@ def extract_json(text):
 # --------------------------------------------------------------------------
 # Feature 1: scene prompts
 # --------------------------------------------------------------------------
-SCENE_SYSTEM = """You design light shows for a Christmas tree covered in ~300-600 addressable LEDs (one RGBW string, so a real warm-white LED is available). You answer with ONLY one JSON object: a "scene recipe". No prose, no markdown fences.
+SCENE_SYSTEM = """You design light shows for a Christmas tree covered in addressable LEDs (usually a few hundred or more, on any number of strings; often RGBW, so a real warm-white LED is available). You answer with ONLY one JSON object: a "scene recipe". No prose, no markdown fences.
 
-Tree geometry: the tree is a cone. z is height, 0 = bottom, 1 = top. theta is the angle around the trunk. x/y are horizontal, r is distance from the trunk.
+Tree geometry: the tree is roughly a cone. z is height, 0 = bottom, 1 = top. theta is the angle around the trunk in degrees: 270 = front (facing the room), 0 = right side seen from the front, 90 = back, 180 = left side. x/y are horizontal, r is distance from the trunk.
+
+Every request comes with this tree's real data:
+- strands: each strand's name, its number of lights, and how many of them are mapped. Lights are numbered from 0 along the wire. Lights that are not mapped stay dark, so do not build a scene on a strand with mapped 0.
+- positions: for each strand, one [height, angle, radius] per light in wire order, starting at light 0: height in percent of the tree (57 means z 0.57), angle in degrees as above, radius in percent of the widest point. null = not mapped. list_every = 2 means only every 2nd light is listed (0, 2, 4, ...).
+Use it: see where each strand runs, where lights are dense or missing, and how the tree is really shaped, and choose heights, widths, turns and targets that suit it.
 
 Recipe format:
 {"name": "short title", "description": "one sentence", "layers": [ ... up to 6 layers ... ]}
-Layers are composited in order onto black. Every layer has: "type", optional "blend" ("add" default, "max", "over", "multiply") and optional "opacity" (0..1, default 1). "over" paints on top of what is below, "add" adds light, "multiply" tints what is below.
+Layers are composited in order onto black. Every layer has: "type", optional "blend" ("add" default, "max", "over", "multiply"), optional "opacity" (0..1, default 1) and optional "where". "over" paints on top of what is below, "add" adds light, "multiply" tints what is below.
+
+"where" limits a layer to some lights. Leave it out to use the whole tree. All parts are optional and a light must match every part you give:
+{"strands": ["A"], "lights": [{"strand": "A", "from": 0, "to": 49}, ...], "height": [0.8, 1], "side": {"angle": 270, "width": 120}}
+Use "strands" to treat strands differently, "lights" for hand-picked runs of lights (from and to are included; up to 60 runs), "height" for a slice of the tree and "side" for one side of it. Use only strand names from the data. Prefer effects that work on the whole tree unless the request or the layout calls for a target.
 
 Layer types and parameters (all optional; defaults are used when missing):
 - solid {color}
@@ -198,27 +207,32 @@ Example 1 (prompt: "classic warm twinkle"):
 Example 2 (prompt: "slow snowfall over a deep blue tree with gold at the top"):
 {"name": "Blue snowfall", "description": "Flakes drift down a midnight-blue tree with a gold crown.", "layers": [{"type": "height_gradient", "stops": [[0, "#0a1a4a"], [0.8, "#102a70"], [1, "gold"]], "opacity": 0.5}, {"type": "snow", "color": "white", "density": 0.6, "fall_speed": 0.12, "flake_size": 0.05}, {"type": "twinkle", "color": "gold", "density": 0.15, "min": 0.0, "opacity": 0.6}]}
 
+Example 3 (prompt: "strand B red, the rest warm, and a gold star at the top"):
+{"name": "Red ribbon", "description": "A red strand on a warm tree with a gold crown.", "layers": [{"type": "solid", "color": "warm", "opacity": 0.4}, {"type": "solid", "color": "red", "blend": "over", "where": {"strands": ["B"]}}, {"type": "twinkle", "color": "gold", "density": 0.8, "min": 0.5, "blend": "over", "where": {"height": [0.93, 1]}}]}
+
 If you are given a previous recipe and a change request, edit that recipe incrementally (keep what the user did not ask to change) and return the complete new recipe."""
 
 
-def _scene_user_message(prompt, previous_recipe):
+def _scene_user_message(prompt, previous_recipe, tree=None):
+    data = "This tree:\n" + json.dumps(tree, separators=(",", ":")) + "\n\n" if tree else ""
     if previous_recipe:
-        return ("Current recipe:\n" + json.dumps(previous_recipe)
+        return (data + "Current recipe:\n" + json.dumps(previous_recipe)
                 + f"\n\nChange request: {prompt}\n\nReturn the complete updated recipe as one JSON object.")
-    return f"Prompt: {prompt}\n\nReturn the recipe as one JSON object."
+    return data + f"Prompt: {prompt}\n\nReturn the recipe as one JSON object."
 
 
-def generate_scene(prompt, api_key, model=None, previous_recipe=None):
-    """Ask Claude for a recipe. Returns (clean_recipe, warnings). One retry on invalid output."""
+def generate_scene(prompt, api_key, model=None, previous_recipe=None, tree=None):
+    """Ask Claude for a recipe.  tree: scene.describe_tree() of the real tree. Returns (clean_recipe, warnings). One retry on invalid output."""
     prompt = (prompt or "").strip()
     if not prompt:
         raise LLMError("Describe the scene you want first.")
-    messages = [{"role": "user", "content": _scene_user_message(prompt[:1000], previous_recipe)}]
+    messages = [{"role": "user", "content": _scene_user_message(prompt[:1000], previous_recipe, tree)}]
+    strands = {s["name"]: s["lights"] for s in tree["strands"]} if tree else None
     last_problem = ""
     for attempt in (1, 2):
         text = call_claude(api_key, model, SCENE_SYSTEM, messages, effort="medium")
         try:
-            return scene.validate_recipe(extract_json(text))
+            return scene.validate_recipe(extract_json(text), strands)
         except ValueError as e:
             last_problem = str(e)
             if attempt == 2:

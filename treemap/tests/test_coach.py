@@ -86,7 +86,7 @@ def client(tmp_path):
 
 def finish(tmp_path, view):
     """A simulated blink scan saved through the real finish step."""
-    tracks, sch, truth = scan(3, strands=2)
+    tracks, sch, truth = scan(3, strands=(300, 300))
     s = blinkmap.BlinkSession([A, B], lambda *a, **k: None, symbol_ms=133, repeats=3, pilot_symbols=8, groups=4)
     s.player.schedule = sch
     res = s.finish({"view": view, "tracks": tracks, "frame_w": W, "frame_h": H, "clock_offset_ms": OFFSET},
