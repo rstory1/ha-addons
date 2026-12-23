@@ -29,6 +29,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 import blinkmap
+import coach
 import datadir
 import effects
 import effects3d
@@ -2158,6 +2159,33 @@ class Controller:
             self._spatial_stats(stats, ok, W, H)
         return stats
 
+    def scan_coach(self):
+        """What to scan next, judged from all sides (Claude with the overlay photos; plain rules without a key)."""
+        cfg = self.get_config()
+        f = coach.facts(self.captures_dir, cfg["nodes"], float(cfg["threshold"]))
+        photos = []
+        for v in coach.VIEW_ORDER:
+            p = self.captures_dir / f"{v}_overlay.png"
+            img = cv2.imread(str(p)) if f["views"][v]["scanned"] and p.exists() else None
+            if img is None:
+                continue
+            k = min(1.0, 1280.0 / max(img.shape[:2]))
+            if k < 1:
+                img = cv2.resize(img, None, fx=k, fy=k, interpolation=cv2.INTER_AREA)
+            ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 85])
+            if ok:
+                photos.append((v, buf.tobytes()))
+        key = llm.load_key(self.secrets_path)
+        if not key or not photos:
+            res = coach.offline(f, "" if key else "Add a Claude API key in Settings for advice based on your photos.")
+        else:
+            try:
+                res = coach.advise(f, photos, key, cfg.get("llm_model") or llm.DEFAULT_MODEL)
+            except llm.LLMError as e:
+                res = coach.offline(f, f"Claude was not available: {e}")
+        res["facts"] = f
+        return res
+
     def check_capture(self, view):
         if view not in VIEWS:
             raise ApiError(400, f"view must be one of {VIEWS}")
@@ -2655,6 +2683,10 @@ def create_app(config_path=None, captures_dir=None, coords_path=None, background
     @app.post("/api/reactions/{rid}/test")
     def reactions_test(rid: str):
         return ctl.reaction_test(rid)
+
+    @app.post("/api/scan/coach")
+    def scan_coach():
+        return ctl.scan_coach()
 
     @app.post("/api/capture/check")
     def capture_check(body: dict = Body(...)):

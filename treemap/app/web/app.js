@@ -877,6 +877,27 @@ async function scanBlink(v, keep, ts) {
   } finally { abortCtl = null; steadyReset(); setScanUi(false); renderViewPick(); }
 }
 
+/* scan coach: what to scan next, from all sides together */
+$("btnCoach").onclick = async () => {
+  const out = $("coachResult");
+  $("btnCoach").disabled = true;
+  out.innerHTML = '<span class="spin"></span><span class="muted">Looking at your scans...</span>';
+  try {
+    const r = await api("api/scan/coach", "POST");
+    out.innerHTML = `<p><span class="badge ${r.ready ? "good" : "usable"}">${r.ready ? "ready" : "not yet"}</span>${esc(r.summary)}</p>`
+      + r.next.map((n) => `<div class="checkrow"><div class="hd"><b>${esc(n.view)}</b><button class="small secondary" type="button" data-view="${esc(n.view)}">Scan this side</button></div>`
+        + `<div>${esc(n.why)}</div>${n.how ? `<div class="muted">${esc(n.how)}</div>` : ""}</div>`).join("")
+      + (r.tips.length ? `<ul>${r.tips.map((t) => `<li>${esc(t)}</li>`).join("")}</ul>` : "")
+      + (r.note ? `<p class="muted">${esc(r.note)}</p>` : "");
+    out.querySelectorAll("button[data-view]").forEach((b) => b.onclick = () => {
+      if (scanning) return;
+      wiz.view = b.dataset.view; $("scanResult").textContent = ""; renderViewPick(); saveWiz();
+      $("viewPick").scrollIntoView({ behavior: "smooth", block: "center" });
+    });
+  } catch (e) { out.innerHTML = `<span class="bad">${esc(friendly(e))}</span>`; }
+  finally { $("btnCoach").disabled = false; }
+};
+
 /* capture check (Claude vision) */
 const checks = {};
 let checkSig = "";

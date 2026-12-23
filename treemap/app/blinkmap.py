@@ -1084,8 +1084,9 @@ class BlinkSession:
                 pass
         if ov:
             sch["group_t0_override"] = ov
-        rows = decode_tracks(apply_gyro_weights(tracks, payload.get("group_info"), payload.get("t_base_ms")), sch,
-                             payload.get("clock_offset_ms", 0.0), fw, fh, info=info)
+        import blinkdecode                            # imports this module
+        rows = blinkdecode.decode(apply_gyro_weights(tracks, payload.get("group_info"), payload.get("t_base_ms")), sch,
+                                  payload.get("clock_offset_ms", 0.0), fw, fh, info=info)
         total = self.player.n
         out = Path(capture_dir)
         out.mkdir(parents=True, exist_ok=True)
