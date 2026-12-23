@@ -175,6 +175,7 @@ Tree geometry: the tree is roughly a cone. z is height, 0 = bottom, 1 = top. the
 Every request comes with this tree's real data:
 - strands: each strand's name, its number of lights, and how many of them are mapped. Lights are numbered from 0 along the wire. Lights that are not mapped stay dark, so do not build a scene on a strand with mapped 0.
 - positions: for each strand, one [height, angle, radius] per light in wire order, starting at light 0: height in percent of the tree (57 means z 0.57), angle in degrees as above, radius in percent of the widest point. null = not mapped. list_every = 2 means only every 2nd light is listed (0, 2, 4, ...).
+- ornaments (only when they have been located): name, height in percent, angle and glow colour of each ornament on this tree. The app knows which lights are around each one.
 Use it: see where each strand runs, where lights are dense or missing, and how the tree is really shaped, and choose heights, widths, turns and targets that suit it.
 
 Recipe format:
@@ -183,7 +184,8 @@ Layers are composited in order onto black. Every layer has: "type", optional "bl
 
 "where" limits a layer to some lights. Leave it out to use the whole tree. All parts are optional and a light must match every part you give:
 {"strands": ["A"], "lights": [{"strand": "A", "from": 0, "to": 49}, ...], "height": [0.8, 1], "side": {"angle": 270, "width": 120}}
-Use "strands" to treat strands differently, "lights" for hand-picked runs of lights (from and to are included; up to 60 runs), "height" for a slice of the tree and "side" for one side of it. Use only strand names from the data. Prefer effects that work on the whole tree unless the request or the layout calls for a target.
+Use "strands" to treat strands differently, "lights" for hand-picked runs of lights (from and to are included; up to 60 runs), "height" for a slice of the tree and "side" for one side of it. Use only strand names from the data.
+"where" can also be {"ornaments": {"names": ["football"], "lights": 8}}: only the lights around those ornaments ("lights" 1-30 = how many around each, 8 is a snug glow; names can be "all"). It works with every layer type, for example fire around one ornament. Prefer effects that work on the whole tree unless the request or the layout calls for a target.
 
 Layer types and parameters (all optional; defaults are used when missing):
 - solid {color}
@@ -196,6 +198,7 @@ Layer types and parameters (all optional; defaults are used when missing):
 - fire {intensity 0..1, speed 0.1..4, base_color (low, hot), tip_color (high, cooler)}
 - pulse {color, period_s 0.5..20, min 0..1}
 - rainbow {axis: "z"|"theta", speed -2..2, cycles 0.5..4}
+- ornaments {names: ["football", ...] or "all", lights 1..30 (around each), color: "own" (each ornament's own colour) or a color, motion: "steady"|"pulse"|"twinkle"|"tour" (one ornament after another around the tree), period_s 0.5..30 (for tour: seconds per ornament)}. Use blend "over" and a dim base below it so the ornaments stand out. When someone names an ornament, pick the closest name from the data; use this layer only when ornaments are in the data.
 
 Colors: "#rrggbb", [r,g,b] (0-255), or a name: warm, white, red, green, blue, gold, silver, orange, purple, pink, cyan, ice, candy red, forest green. Use "warm" for a classic warm-white look.
 
@@ -210,18 +213,21 @@ Example 2 (prompt: "slow snowfall over a deep blue tree with gold at the top"):
 Example 3 (prompt: "strand B red, the rest warm, and a gold star at the top"):
 {"name": "Red ribbon", "description": "A red strand on a warm tree with a gold crown.", "layers": [{"type": "solid", "color": "warm", "opacity": 0.4}, {"type": "solid", "color": "red", "blend": "over", "where": {"strands": ["B"]}}, {"type": "twinkle", "color": "gold", "density": 0.8, "min": 0.5, "blend": "over", "where": {"height": [0.93, 1]}}]}
 
+Example 4 (prompt: "make the lights around the football glow red", with a football in the ornaments):
+{"name": "Football glow", "description": "A dim warm tree with a red glow around the football.", "layers": [{"type": "solid", "color": "warm", "opacity": 0.2}, {"type": "ornaments", "names": ["football"], "lights": 10, "color": "red", "motion": "steady", "blend": "over"}]}
+
 If you are given a previous recipe and a change request, edit that recipe incrementally (keep what the user did not ask to change) and return the complete new recipe."""
 
 
 def _scene_user_message(prompt, previous_recipe, tree=None):
     data = "This tree:\n" + json.dumps(tree, separators=(",", ":")) + "\n\n" if tree else ""
     if previous_recipe:
-        return (data + "Current recipe:\n" + json.dumps(previous_recipe)
+        return (data + "Current recipe:\n" + json.dumps(scene.without_spots(previous_recipe))
                 + f"\n\nChange request: {prompt}\n\nReturn the complete updated recipe as one JSON object.")
     return data + f"Prompt: {prompt}\n\nReturn the recipe as one JSON object."
 
 
-def generate_scene(prompt, api_key, model=None, previous_recipe=None, tree=None):
+def generate_scene(prompt, api_key, model=None, previous_recipe=None, tree=None, ornaments=None):
     """Ask Claude for a recipe.  tree: scene.describe_tree() of the real tree. Returns (clean_recipe, warnings). One retry on invalid output."""
     prompt = (prompt or "").strip()
     if not prompt:
@@ -232,7 +238,7 @@ def generate_scene(prompt, api_key, model=None, previous_recipe=None, tree=None)
     for attempt in (1, 2):
         text = call_claude(api_key, model, SCENE_SYSTEM, messages, effort="medium")
         try:
-            return scene.validate_recipe(extract_json(text), strands)
+            return scene.validate_recipe(extract_json(text), strands, ornaments)
         except ValueError as e:
             last_problem = str(e)
             if attempt == 2:

@@ -38,6 +38,7 @@ import ha_mqtt
 import llm
 import map_tree
 import mapfix
+import ornaments
 import phone_map
 import photoclean
 import presets
@@ -901,6 +902,7 @@ class Controller:
                 "presets.json": base / "presets.json",
                 "schedules.json": base / "schedules.json",
                 "scenes.json": self.scenes_path,
+                "ornaments.json": self._ornaments_path(),
                 "reactions.json": base / "reactions.json"}
 
     def make_backup(self):
@@ -1827,7 +1829,7 @@ class Controller:
             score = photoclean.compare(views, drop, **kw) if n else None
         except (ValueError, KeyError, np.linalg.LinAlgError):
             score = None
-        used = bool(n and score and score[1] <= photoclean.TOLERANCE * score[0])
+        used = bool(n and score and photoclean.no_worse(*score))
         for v in views:
             if v["name"] in rows:
                 photoclean.picture(self.captures_dir, v, outlines[v["name"]]["outline"], rows[v["name"]])
@@ -2068,7 +2070,53 @@ class Controller:
                 coords = effects.load_coords(self.coords_path)
             except (OSError, ValueError, KeyError) as e:
                 self._set_error(f"Could not read the tree map: {e}")
-        return scene.describe_tree(nodes, coords)
+        return scene.describe_tree(nodes, coords, self.ornaments())
+
+    # ---- ornaments ---------------------------------------------------------------------
+    def _ornaments_path(self):
+        return self.coords_path.with_name("ornaments.json")
+
+    def ornaments(self):
+        return ornaments.load(self._ornaments_path())
+
+    def _ornament_map(self):
+        return {o["name"]: o for o in self.ornaments()}
+
+    def list_ornaments(self):
+        return {"ornaments": [{k: o[k] for k in ("name", "color", "height", "angle", "views")} for o in self.ornaments()],
+                "pictures": [v for v in VIEWS if (self.captures_dir / f"{v}_ornaments.jpg").exists()]}
+
+    def find_ornaments(self):
+        key, model = self._llm_creds()
+        if not self.coords_path.exists():
+            raise ApiError(400, "Build the 3D tree first (Map tab).")
+        views = solve_3d.views_from_captures(self.captures_dir)
+        views = [v for v in photoclean.without(views, photoclean.load(self.captures_dir)) if v["frame_w"] and v["frame_h"]]
+        photos = [(v["name"], photoclean.photo(self.captures_dir / f"{v['name']}_frame.jpg")) for v in views]
+        photos = [(v, p) for v, p in photos if p]
+        if not photos:
+            raise ApiError(400, "There are no scan photos yet. Scan the sides of the tree first (Map tab).")
+        try:
+            found = ornaments.ask(photos, key, model)
+        except llm.LLMError as e:
+            raise ApiError(502, str(e))
+        items = ornaments.locate(found, views, effects.load_coords(self.coords_path))
+        if not items:
+            raise ApiError(502, "Claude did not find any ornaments near your lights.")
+        ornaments.save(self._ornaments_path(), items)
+        for v in VIEWS:
+            (self.captures_dir / f"{v}_ornaments.jpg").unlink(missing_ok=True)
+        for v, _ in photos:
+            ornaments.picture(self.captures_dir, v, found)
+        return self.list_ornaments()
+
+    def remove_ornament(self, name):
+        items = self.ornaments()
+        left = [o for o in items if o["name"] != name]
+        if len(left) == len(items):
+            raise ApiError(404, f"There is no ornament '{name}'.")
+        ornaments.save(self._ornaments_path(), left)
+        return self.list_ornaments()
 
     def generate_scene(self, prompt, refine=False):
         if self.mode in BUSY_MODES:
@@ -2078,14 +2126,15 @@ class Controller:
         key, model = self._llm_creds()
         previous = scene.ACTIVE.get() if refine else None
         try:
-            recipe, _ = llm.generate_scene(prompt, key, model, previous, tree=self.describe_tree())
+            recipe, _ = llm.generate_scene(prompt, key, model, previous, tree=self.describe_tree(),
+                                           ornaments=self._ornament_map())
         except llm.LLMError as e:
             raise ApiError(502, str(e))
         return self._activate_scene(recipe, prompt)
 
     def apply_scene(self, recipe):
         try:
-            clean, _ = scene.validate_recipe(recipe)
+            clean, _ = scene.validate_recipe(recipe, None, self._ornament_map())
         except ValueError as e:
             raise ApiError(400, str(e))
         if self.mode in BUSY_MODES:
@@ -2498,6 +2547,25 @@ def create_app(config_path=None, captures_dir=None, coords_path=None, background
     @app.post("/api/scene/generate")
     def scene_generate(body: dict = Body(...)):
         return ctl.generate_scene(body.get("prompt"), bool(body.get("refine")))
+
+    @app.get("/api/ornaments")
+    def list_ornaments():
+        return ctl.list_ornaments()
+
+    @app.post("/api/ornaments/find")
+    def find_ornaments():
+        return ctl.find_ornaments()
+
+    @app.post("/api/ornaments/remove")
+    def remove_ornament(body: dict = Body(...)):
+        return ctl.remove_ornament(body.get("name"))
+
+    @app.get("/api/ornaments/{view}.jpg")
+    def ornaments_picture(view: str):
+        p = ctl.captures_dir / f"{view}_ornaments.jpg"
+        if view not in VIEWS or not p.exists():
+            raise ApiError(404, "No ornament picture of this side.")
+        return FileResponse(p, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
     @app.post("/api/scene/apply")
     def scene_apply(body: dict = Body(...)):

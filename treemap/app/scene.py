@@ -12,7 +12,7 @@ Recipe format::
                   "where": {...}, ...}, ... ]}
 
 `where` (optional) limits a layer to some lights: strands, ranges of lights on a strand, a height
-range, a side of the tree.  A light must satisfy every part that is given (see _clean_where).
+range, a side of the tree, the lights around named ornaments.  A light must satisfy every part that is given (see _clean_where).
 
 Up to 6 layers are composited in order onto black. Layer types and their parameters are
 listed in LAYER_SPECS / SCHEMA_TEXT below (SCHEMA_TEXT is also what the LLM is told).
@@ -121,6 +121,50 @@ def _is_num(v):
     return isinstance(v, (int, float)) and not isinstance(v, bool) and bool(np.isfinite(v))
 
 
+ORNAMENT_LIGHTS = 8          # lights around an ornament when the recipe does not say
+
+
+def _spots(d, c):
+    """The ornaments of a layer or a `where`, with their lights written into the recipe ("spots"), so that a saved
+    scene keeps working when the ornaments are searched again.  d: {"names": [..] | "all", "lights": n, "spots"?}"""
+    names = d.get("names", "all")
+    names = [str(n).strip().lower()[:44] for n in (names if isinstance(names, list) else [names])][:100]
+    n = c.num(d, "lights", 1, 30, ORNAMENT_LIGHTS, as_int=True)
+    known = c.ornaments
+    old = [s for s in d.get("spots") or [] if isinstance(s, dict)] if isinstance(d.get("spots"), list) else []
+    if known and (not old or "all" in names or all(q in known for q in names)):
+        if "all" in names:
+            names = list(known)
+        gone = [q for q in names if q not in known]
+        if gone:
+            c.errors.append(f"{c.label}: there is no ornament {gone[0]!r} (ornaments: {', '.join(known)})")
+        spots = [{"name": q, "color": list(known[q]["color"]), "lights": known[q]["lights"][:n]} for q in names if q in known]
+    else:
+        spots = []
+        for s in old[:100]:
+            try:
+                spots.append({"name": str(s["name"])[:44], "color": list(parse_color(s["color"])),
+                              "lights": [[str(a)[:60], int(b)] for a, b in s["lights"]][:30]})
+            except (KeyError, TypeError, ValueError):
+                continue
+        if not spots:
+            c.errors.append(f"{c.label}: no ornaments are known yet - use Find my ornaments first")
+    return {"names": [s["name"] for s in spots], "lights": n, "spots": spots}
+
+
+def without_spots(recipe):
+    """The recipe as Claude sees it: ornament names only, not the lights they stand for."""
+    def strip(d):
+        return {k: v for k, v in d.items() if k != "spots"}
+    layers = []
+    for L in recipe["layers"]:
+        L = strip(L)
+        if "ornaments" in (L.get("where") or {}):
+            L["where"] = dict(L["where"], ornaments=strip(L["where"]["ornaments"]))
+        layers.append(L)
+    return dict(recipe, layers=layers)
+
+
 def _clean_where(w, c, strands=None):
     """{"strands": [name], "lights": [{"strand", "from", "to"}], "height": [lo, hi], "side": {"angle", "width"}}
     -> cleaned dict, or None when there is nothing to limit.  strands {name: count} (optional): the names that exist."""
@@ -161,8 +205,11 @@ def _clean_where(w, c, strands=None):
             out["side"] = {"angle": float(s["angle"]) % 360.0, "width": c.num(s, "width", 1, 360, 180.0)}
         else:
             c.errors.append(f"{c.label}: 'where.side' must be {{angle, width}} in degrees")
+    if w.get("ornaments") is not None:
+        o = w["ornaments"]
+        out["ornaments"] = _spots(o if isinstance(o, dict) else {"names": o}, c)
     for k in w:
-        if k not in ("strands", "lights", "height", "side"):
+        if k not in ("strands", "lights", "height", "side", "ornaments"):
             c.warnings.append(f"{c.label}: 'where.{k}' is not known and was ignored")
     return out or None
 
@@ -260,18 +307,26 @@ def _clean_rainbow(d, c):
             "cycles": c.num(d, "cycles", 0.5, 4, 1.0)}
 
 
-CLEANERS = {"solid": _clean_solid, "height_gradient": _clean_height_gradient, "band": _clean_band,
+def _clean_ornaments(d, c):
+    own = d.get("color") is None or str(d["color"]).strip().lower() == "own"
+    return dict(_spots(d, c), color="own" if own else c.color(d, "color", "warm"),
+                motion=c.choice(d, "motion", ("steady", "pulse", "twinkle", "tour"), "steady"),
+                period_s=c.num(d, "period_s", 0.5, 30, 3.0))
+
+
+CLEANERS = {"ornaments": _clean_ornaments, "solid": _clean_solid, "height_gradient": _clean_height_gradient, "band": _clean_band,
             "spiral": _clean_spiral, "rotating_plane": _clean_rotating_plane,
             "twinkle": _clean_twinkle, "snow": _clean_snow, "fire": _clean_fire,
             "pulse": _clean_pulse, "rainbow": _clean_rainbow}
 LAYER_TYPES = tuple(CLEANERS)
 
 
-def validate_recipe(obj, strands=None):
+def validate_recipe(obj, strands=None, ornaments=None):
     """Return (clean_recipe, warnings). Clamps numbers, normalises colors to [r,g,b],
     fills defaults. Raises ValueError (message lists every problem) if unusable.
     strands {name: count}: reject layers aimed at a strand that does not exist (new scenes only: a saved
-    scene must keep loading after a strand was removed)."""
+    scene must keep loading after a strand was removed).
+    ornaments {name: {"color", "lights"}}: the ornaments that layers can name."""
     if isinstance(obj, str):
         try:
             obj = json.loads(obj)
@@ -299,6 +354,7 @@ def validate_recipe(obj, strands=None):
         typ = typ.strip().lower()
         label = f"layer {i + 1} ({typ})"
         c = _Ctx(label, warnings, errors)
+        c.ornaments = ornaments or {}
         clean = {"type": typ,
                  "blend": c.choice(ly, "blend", BLENDS, "add"),
                  "opacity": c.num(ly, "opacity", 0, 1, 1.0)}
@@ -470,7 +526,53 @@ def _r_rainbow(L, t, x, y, z, r, th):
     return _hsv_to_rgb(base * L["cycles"] - L["speed"] * t), np.ones(len(z))
 
 
-RENDERERS = {"solid": _r_solid, "height_gradient": _r_height_gradient, "band": _r_band,
+_MEMBER_CACHE = {}
+
+
+def _members(spots, node, index):
+    """(ornaments, lights) weights: 1 for the nearest light of an ornament, less for the outer ones, 0 elsewhere."""
+    key = id(spots), id(node)
+    hit = _MEMBER_CACHE.get(key)
+    if hit is not None and hit[0] is spots and hit[1] is node:
+        return hit[2]
+    at = {(str(n), int(i)): j for j, (n, i) in enumerate(zip(node, index))}
+    W = np.zeros((len(spots), len(node)))
+    for a, s in enumerate(spots):
+        for b, (n, i) in enumerate(s["lights"]):
+            j = at.get((n, i))
+            if j is not None:
+                W[a, j] = 1.0 - 0.55 * b / max(len(s["lights"]) - 1, 1)
+    if len(_MEMBER_CACHE) > 24:
+        _MEMBER_CACHE.clear()
+    _MEMBER_CACHE[key] = spots, node, W
+    return W
+
+
+def _r_ornaments(L, t, x, y, z, r, th, node=None, index=None):
+    n, N = len(L["spots"]), len(z)
+    if node is None or index is None or not n:
+        return np.zeros((N, 3)), np.zeros(N)
+    W, k, p = _members(L["spots"], node, index), np.arange(n), L["period_s"]
+    if L["motion"] == "pulse":
+        lev = 0.55 - 0.45 * np.cos(2 * np.pi * t / p) * np.ones(n)
+    elif L["motion"] == "twinkle":
+        lev = 0.12 + 0.88 * (0.5 + 0.5 * np.sin(2 * np.pi * (t / p * (0.7 + 0.6 * _hash01(k, 3)) + _hash01(k, 7)))) ** 2
+    elif L["motion"] == "tour":                         # one after the other: hold, then fade into the next
+        off = np.abs((t / p - k + n / 2.0) % n - n / 2.0)
+        lev = _smoothstep(0.0, 1.0, np.clip(1.5 - 2.0 * off, 0, 1)) if n > 1 else np.ones(1)
+    else:
+        lev = np.ones(n)
+    A = W * np.asarray(lev)[:, None]
+    best = A.argmax(0)                                   # a light between two ornaments belongs to the brighter one
+    a = A[best, np.arange(N)]
+    if L["color"] == "own":
+        rgb = _c01([s["color"] for s in L["spots"]])[best]
+    else:
+        rgb = np.tile(_c01(L["color"]), (N, 1))
+    return rgb, a
+
+
+RENDERERS = {"ornaments": _r_ornaments, "solid": _r_solid, "height_gradient": _r_height_gradient, "band": _r_band,
              "spiral": _r_spiral, "rotating_plane": _r_rotating_plane, "twinkle": _r_twinkle,
              "snow": _r_snow, "fire": _r_fire, "pulse": _r_pulse, "rainbow": _r_rainbow}
 
@@ -495,6 +597,8 @@ def _where_mask(w, z, theta, node, index):
         off = (np.degrees(theta) - w["side"]["angle"] + 180.0) % 360.0 - 180.0
         m &= np.abs(off) <= w["side"]["width"] / 2.0 + 1e-9
     if node is not None:
+        if "ornaments" in w and index is not None:
+            m &= _members(w["ornaments"]["spots"], node, index).max(0) > 0
         if "strands" in w:
             m &= np.isin(node, w["strands"])
         if "lights" in w and index is not None:
@@ -512,7 +616,8 @@ def render_recipe(recipe, t, x, y, z, r, theta, node=None, index=None):
         theta = np.radians(theta)
     canvas = np.zeros((len(z), 3))
     for L in recipe["layers"]:
-        rgb, a = RENDERERS[L["type"]](L, float(t), x, y, z, r, theta)
+        more = (node, index) if L["type"] == "ornaments" else ()
+        rgb, a = RENDERERS[L["type"]](L, float(t), x, y, z, r, theta, *more)
         if L.get("where"):
             a = a * _where_mask(L["where"], z, theta, node, index)
         canvas = _blend(canvas, rgb, a, L["blend"], L["opacity"])
@@ -525,10 +630,13 @@ def render_recipe(recipe, t, x, y, z, r, theta, node=None, index=None):
 MAX_LISTED = 2500           # lights listed one by one; a bigger tree lists every 2nd, 3rd, ... light
 
 
-def describe_tree(nodes, coords=None):
+def describe_tree(nodes, coords=None, ornaments=()):
     """{"strands": [{name, lights, mapped}], "list_every", "positions": {strand: [[height %, angle deg, radius %] | null]}}
     nodes: config nodes; coords: effects.load_coords() or None when the tree is not mapped yet."""
     out = {"strands": [], "total_lights": sum(int(n["count"]) for n in nodes)}
+    if ornaments:
+        out["ornaments"] = [{"name": o["name"], "height": int(round(100 * o["height"])), "angle": int(o["angle"]),
+                             "color": "#%02x%02x%02x" % tuple(o["color"])} for o in ornaments]
     if coords is None or not len(coords["z"]):
         out["strands"] = [{"name": n["name"], "lights": int(n["count"]), "mapped": 0} for n in nodes]
         return out

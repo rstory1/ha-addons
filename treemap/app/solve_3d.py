@@ -624,13 +624,19 @@ def solve_views(views, threshold=40.0, mirror=False, verbose=True, smooth=True,
             def fun(q, i=i, m=m, sw=sw, p0=p0, idx=idx):
                 p = p0.copy(); p[idx] = q
                 rh, rz = view_resid(i, p, X, Y, Z, m)
-                # weak pull to level: rolls common to all views are only the tree leaning
+                # weak pull to level
                 return np.concatenate([sw * rh, sw * rz, [ROLL_PULL * p[4]]])
             sol = least_squares(fun, p0[idx], bounds=(lo[idx], hi[idx]), method="trf",
                                 x_scale=1.0, max_nfev=20)
             p0[idx] = sol.x
             phi[i], s[i], c[i], t[i], roll[i] = p0
-            if fit_roll:
+        if fit_roll:
+            # Rolls that follow the camera angle like a cos + b sin are the whole tree leaning: the photos cannot
+            # tell that from leaning phones, and the solver would drift into a tilted map.  Take the phones as
+            # level on average and keep only what differs from side to side.
+            A = np.column_stack([np.cos(phi), np.sin(phi)])
+            roll = roll - A @ np.linalg.lstsq(A, roll, rcond=None)[0] if nv > 2 else np.zeros(nv)
+            for i in range(nv):
                 Hs[i], Zs[i] = level(i, roll[i])
         if verbose and (it % 10 == 9 or it == iters - 1):
             print(f"  iter {it + 1}: sigma={sig:.4f}  "

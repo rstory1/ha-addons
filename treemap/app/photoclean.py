@@ -20,6 +20,7 @@ MARGIN = 0.015              # of the picture height: a spot this close outside t
 MAX_DROP = 0.20             # more than this share of a side outside = the outline is wrong, not the lights
 PHOTO_SIZE = 1280
 TOLERANCE = 1.05            # the hidden-sightings error may be this much larger: it is noisy when little is dropped
+SLACK = 0.001               # ... or larger by this share of the tree height, which is noise on a very exact map
 
 SYSTEM = """You help map the lights on a Christmas tree. You get one photo per side of the same tree. A program has already found blinking lights in each photo, but some of what it found is not on the tree: reflections in windows, mirrors, picture glass, a TV or a shiny floor, and glow on walls. Your job is to outline the tree, so that everything outside can be ignored.
 
@@ -144,6 +145,10 @@ def _predict_error(train, test, res):
         e = np.hypot(*(proj(fit.x, np.array([pos[_key(r)] for r in want])) - T).T)
         err.update({(v["name"], *_key(r)): float(x) for r, x in zip(want, e)})
     return err
+
+
+def no_worse(before, after):
+    return after <= max(TOLERANCE * before, before + SLACK)
 
 
 def compare(views, drop, folds=4, **kw):

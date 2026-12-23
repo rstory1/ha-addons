@@ -89,7 +89,8 @@ def test_plan_finds_only_the_fakes():
     drop, _, ignored = photoclean.plan(views, outlines)
     assert not ignored and drop["back"] == fakes and not any(drop[v] for v in NAMES if v != "back")
     before, after = photoclean.compare(views, drop, **KW)
-    assert after <= photoclean.TOLERANCE * before
+    assert photoclean.no_worse(before, after)
+    assert not photoclean.no_worse(0.03, 0.034) and not photoclean.no_worse(0.008, 0.035)
 
 
 def test_wrong_outline_is_ignored():

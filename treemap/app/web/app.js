@@ -330,6 +330,52 @@ function showScene(r) {
   $("sceneJson").value = JSON.stringify(r.recipe, null, 2);
   $("sceneSavePreset").hidden = false;
 }
+/* ornaments: found once by Claude in the scan photos; lighting them up needs no further request */
+const ornScene = (name, layer) => ({ name, layers: [{ type: "solid", color: "warm", opacity: 0.12 }, Object.assign({ type: "ornaments", blend: "over" }, layer)] });
+async function playOrnaments(recipe) {
+  setSceneBusy(true, "Applying...");
+  try { showScene(await api("api/scene/apply", "POST", { recipe })); pollState(); }
+  catch (e) { toast(friendly(e), "err"); }
+  finally { setSceneBusy(false); }
+}
+function paintOrnaments(r) {
+  const list = asList(r, "ornaments"), chip = (box, text, fn, rgb) => {
+    const b = document.createElement("button");
+    b.className = "chip"; b.type = "button"; b.textContent = text;
+    if (rgb) b.style.borderColor = `rgb(${rgb.map(Number).join(",")})`;
+    b.onclick = fn; $(box).appendChild(b); return b;
+  };
+  $("ornPlay").innerHTML = ""; $("ornList").innerHTML = "";
+  $("ornHelp").textContent = list.length ? "Tap one to light it up; press and hold to remove it. You can also name them in a scene, like \"fire around the football\"."
+    : "Claude looks at your scan photos and finds your ornaments, so scenes can light them up. Your scan photos are sent to Claude.";
+  $("ornFind").textContent = list.length ? "Find them again" : "Find my ornaments";
+  if (list.length) {
+    chip("ornPlay", "All in their own color", () => playOrnaments(ornScene("Ornament glow", { names: "all", lights: 6 })));
+    chip("ornPlay", "Ornament tour", () => playOrnaments(ornScene("Ornament tour", { names: "all", lights: 12, motion: "tour", period_s: 3 })));
+    chip("ornPlay", "Twinkle", () => playOrnaments(ornScene("Ornament twinkle", { names: "all", lights: 6, motion: "twinkle", period_s: 4 })));
+  }
+  list.forEach((o) => {
+    let held = false, timer = null;
+    const b = chip("ornList", o.name, () => { if (held) { held = false; return; } playOrnaments(ornScene(o.name, { names: [o.name], lights: 10 })); }, o.color);
+    const stop = () => clearTimeout(timer);
+    b.onpointerdown = () => { held = false; timer = setTimeout(async () => {
+      held = true;
+      if (await askConfirm("Remove this ornament?", `"${o.name}" will no longer be used in new scenes.`)) run(async () => paintOrnaments(await api("api/ornaments/remove", "POST", { name: o.name })));
+      held = false;
+    }, 600); };
+    b.onpointerup = stop; b.onpointerleave = stop; b.onpointercancel = stop; b.oncontextmenu = (e) => e.preventDefault();
+  });
+  $("ornPics").hidden = !(r.pictures || []).length || !list.length;
+  $("ornPicList").innerHTML = (r.pictures || []).map((v) => `<p class="muted">${esc(v)}</p><img loading="lazy" src="api/ornaments/${encodeURIComponent(v)}.jpg?t=${Date.now()}" alt="Ornaments on the ${esc(v)} side" style="width:100%;border-radius:8px">`).join("");
+}
+$("ornFind").onclick = async () => {
+  $("ornFind").disabled = true;
+  $("ornState").innerHTML = '<span class="spin"></span>Claude is looking for your ornaments. This can take a minute or two...';
+  try { const r = await api("api/ornaments/find", "POST"); paintOrnaments(r); $("ornState").textContent = `Found ${r.ornaments.length} ornaments.`; }
+  catch (e) { $("ornState").innerHTML = `<span class="bad">${esc(friendly(e))}</span>`; }
+  finally { $("ornFind").disabled = false; }
+};
+api("api/ornaments").then(paintOrnaments).catch(() => { $("ornBox").hidden = true; });
 function setSceneBusy(on, msg) {
   sceneBusy = on;
   ["sceneCreate", "sceneRefine", "sceneApply"].forEach((id) => $(id).disabled = on);

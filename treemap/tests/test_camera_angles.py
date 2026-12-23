@@ -62,6 +62,24 @@ def test_measures_where_the_person_stood(seed):
     assert error(res, P) < 0.7 * error(old, P), (error(res, P), error(old, P))
 
 
+def lean(res, P):
+    """How far the map's vertical is off the true one, in degrees."""
+    Q = np.column_stack([res["x"], res["y"], res["z"]])
+    ok = res["nviews"] >= 2
+    A, B = Q[ok] - Q[ok].mean(0), P[ok] - P[ok].mean(0)
+    U, _, Vt = np.linalg.svd(A.T @ B)
+    R = U @ np.diag([1, 1, np.sign(np.linalg.det(U @ Vt))]) @ Vt
+    return float(np.degrees(np.arccos(np.clip(R[2, 2], -1, 1))))
+
+
+@pytest.mark.parametrize("rolls", [(0, 0, 0, 0), (3, -2, 4, -3), (2, 2, 2, 2), (-3, 1, 0, 3)])
+@pytest.mark.parametrize("seed", range(2))
+def test_map_stands_upright(rolls, seed):
+    P, views = scan([0, 97, 150, 248], rolls, seed=seed)
+    res = solve_3d.solve_captures(views, 40.0, False, 1.0, COUNTS)
+    assert res["angles_measured"] and lean(res, P) < 4, lean(res, P)
+
+
 def test_exact_quarter_turns_are_not_made_worse():
     P, views = scan([0, 90, 180, 270], seed=5)
     kw = dict(threshold=40.0, camera_distance=1.0, node_counts=COUNTS)
